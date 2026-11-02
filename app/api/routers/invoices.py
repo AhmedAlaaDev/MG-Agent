@@ -1,6 +1,7 @@
 """Invoice / debit-note extraction and Dynamics cost-posting routes."""
 
 import asyncio
+import copy
 import json
 import logging
 import os
@@ -857,25 +858,34 @@ async def extract_invoice_documents(
             warnings.append(f"Dynamics lookups unavailable: {type(client_exc).__name__}")
             logger.warning("Dataverse client is unavailable for document review: %s", client_exc)
 
+        operation_matches: Dict[tuple[str, str], Dict[str, Any]] = {}
         for document in documents:
             payload = to_invoice_payload(document)
             document["invoice_payload"] = payload
-            try:
-                document["operation_match"] = await run_in_threadpool(
-                    find_operation_candidates,
-                    client,
-                    document.get("bill_of_lading"),
-                    container_number=document.get("container_number"),
-                )
-            except Exception as match_exc:
-                logger.warning("Operation match failed: %s", match_exc)
-                document["operation_match"] = {
-                    "extracted_reference": document.get("bill_of_lading"),
-                    "status": "error",
-                    "selected_operation_id": None,
-                    "candidates": [],
-                    "error": "Operation search failed.",
-                }
+            bill_of_lading = document.get("bill_of_lading")
+            container_number = document.get("container_number")
+            match_key = (
+                str(bill_of_lading or "").strip().upper(),
+                str(container_number or "").strip().upper(),
+            )
+            if match_key not in operation_matches:
+                try:
+                    operation_matches[match_key] = await run_in_threadpool(
+                        find_operation_candidates,
+                        client,
+                        bill_of_lading,
+                        container_number=container_number,
+                    )
+                except Exception as match_exc:
+                    logger.warning("Operation match failed: %s", match_exc)
+                    operation_matches[match_key] = {
+                        "extracted_reference": bill_of_lading,
+                        "status": "error",
+                        "selected_operation_id": None,
+                        "candidates": [],
+                        "error": "Operation search failed.",
+                    }
+            document["operation_match"] = copy.deepcopy(operation_matches[match_key])
             if client:
                 document["dynamics_mapping"] = build_single_invoice_lookup_plan(payload, references, reference_errors)
 
