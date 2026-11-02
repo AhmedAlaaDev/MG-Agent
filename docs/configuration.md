@@ -32,6 +32,12 @@ Allowed model ids are listed in `app.core.config.GEMINI_MODELS` and exposed at `
 keep document segmentation responsive. Other PDF routes use `OCR_DPI`. Gemini
 enrichment for scanned invoices receives the original PDF pages.
 
+The Invoice Upload review uses `POST /extract/invoice/documents/jobs` to start
+extraction and polls `GET /extract/invoice/documents/jobs/{job_id}` for the result.
+The existing synchronous `POST /extract/invoice/documents` remains available.
+Jobs run in the single production worker; completed results expire after 15
+minutes, and an in-progress job is lost if the worker restarts.
+
 ## Excel
 
 | Variable | Default | Purpose |

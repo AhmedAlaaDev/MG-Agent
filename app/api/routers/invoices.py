@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import io
 import json
 import logging
 import os
@@ -12,8 +13,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
-from typing import Any, Dict, List, Optional
-from uuid import UUID
+from typing import Any, Dict, List, Literal, Optional
+from uuid import UUID, uuid4
 
 logger = logging.getLogger(__name__)
 progress_logger = logging.getLogger("uvicorn.error")
@@ -106,6 +107,20 @@ from app.api.schemas import FinancialDocumentsResponse, InvoiceExtractResponse, 
 router = APIRouter()
 logger = logging.getLogger(__name__)
 INVOICE_REVIEW_OCR_DPI = 200
+_FINANCIAL_REVIEW_JOBS: Dict[str, Dict[str, Any]] = {}
+_FINANCIAL_REVIEW_TASKS: set[asyncio.Task[None]] = set()
+_FINANCIAL_REVIEW_JOB_TTL = 15 * 60
+_FINANCIAL_REVIEW_ACTIVE_LIMIT = 2
+_FINANCIAL_REVIEW_STORED_LIMIT = 100
+
+
+class FinancialReviewJobStart(BaseModel):
+    job_id: str
+
+
+class FinancialReviewJobStatus(BaseModel):
+    status: Literal["running", "completed"]
+    result: Optional[FinancialDocumentsResponse] = None
 
 def _extract_wecan_excel_invoice(file_bytes: bytes, filename: str) -> Dict[str, Any]:
     """Deterministically parse a legacy WE-CAN .xls/.xlsx invoice workbook."""
@@ -793,6 +808,67 @@ async def extract_invoice(
                 _IDEMPOTENT_RESULTS.pop(next(iter(_IDEMPOTENT_RESULTS)))
             _IDEMPOTENT_RESULTS[key] = response
         return response
+
+
+def _prune_financial_review_jobs() -> None:
+    now = time.monotonic()
+    expired = [
+        job_id for job_id, job in _FINANCIAL_REVIEW_JOBS.items()
+        if job["status"] == "completed" and now - job["completed_at"] > _FINANCIAL_REVIEW_JOB_TTL
+    ]
+    for job_id in expired:
+        del _FINANCIAL_REVIEW_JOBS[job_id]
+
+
+async def _run_financial_review_job(job_id: str, file_bytes: bytes, filename: str) -> None:
+    upload = UploadFile(file=io.BytesIO(file_bytes), filename=filename)
+    try:
+        result = await extract_invoice_documents(upload)
+    except Exception:
+        logger.exception("Financial review job failed")
+        result = FinancialDocumentsResponse(success=False, error="Document extraction failed. Please retry.")
+    finally:
+        await upload.close()
+    _FINANCIAL_REVIEW_JOBS[job_id].update(
+        status="completed", result=result, completed_at=time.monotonic()
+    )
+
+
+@router.post(
+    "/extract/invoice/documents/jobs",
+    response_model=FinancialReviewJobStart,
+    status_code=202,
+    tags=["Invoice Extraction"],
+)
+async def start_financial_review_job(file: UploadFile = File(...)) -> FinancialReviewJobStart:
+    file_bytes = await file.read()
+    if not file_bytes:
+        raise HTTPException(status_code=400, detail="The uploaded file is empty.")
+    _prune_financial_review_jobs()
+    if len(_FINANCIAL_REVIEW_JOBS) >= _FINANCIAL_REVIEW_STORED_LIMIT or sum(
+        job["status"] == "running" for job in _FINANCIAL_REVIEW_JOBS.values()
+    ) >= _FINANCIAL_REVIEW_ACTIVE_LIMIT:
+        raise HTTPException(status_code=503, detail="Document review is busy. Please retry shortly.")
+    job_id = uuid4().hex
+    _FINANCIAL_REVIEW_JOBS[job_id] = {"status": "running", "result": None}
+    task = asyncio.create_task(_run_financial_review_job(job_id, file_bytes, file.filename or "upload.pdf"))
+    _FINANCIAL_REVIEW_TASKS.add(task)
+    task.add_done_callback(_FINANCIAL_REVIEW_TASKS.discard)
+    return FinancialReviewJobStart(job_id=job_id)
+
+
+@router.get(
+    "/extract/invoice/documents/jobs/{job_id}",
+    response_model=FinancialReviewJobStatus,
+    response_model_exclude_none=True,
+    tags=["Invoice Extraction"],
+)
+async def get_financial_review_job(job_id: str) -> FinancialReviewJobStatus:
+    _prune_financial_review_jobs()
+    job = _FINANCIAL_REVIEW_JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="This document review is no longer available. Upload the file again.")
+    return FinancialReviewJobStatus(status=job["status"], result=job["result"])
 
 
 @router.post(
