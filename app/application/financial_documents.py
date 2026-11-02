@@ -379,8 +379,7 @@ def _saco_document(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     lines = raw["lines"]
     joined = "\n".join(lines)
     recognized = re.search(r"SACO\s+SHIPPING\s+EGYPT", joined, re.I)
-    tax_match = re.search(r"\b(\d{9})\b", joined)
-    if not recognized and not (raw.get("reference") and tax_match):
+    if not recognized:
         return None
     identity = _saco_identity(raw, joined)
     currency = _saco_currency(lines, joined)
