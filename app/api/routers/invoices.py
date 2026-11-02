@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -15,6 +16,7 @@ from typing import Any, Dict, List, Optional
 from uuid import UUID
 
 logger = logging.getLogger(__name__)
+progress_logger = logging.getLogger("uvicorn.error")
 
 from fastapi import APIRouter, Body, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -802,22 +804,35 @@ async def extract_invoice_documents(
     file: UploadFile = File(..., description="PDF that may contain several invoices or claims"),
 ):
     """Dry run only: split the upload into documents and propose operation matches."""
+    request_started = time.perf_counter()
     try:
         file_bytes = await file.read()
         filename = file.filename or "upload.pdf"
+        progress_logger.info("Invoice review received upload: bytes=%d", len(file_bytes))
+        ocr_started = time.perf_counter()
+        progress_logger.info("Invoice review OCR started")
         extracted = await run_in_threadpool(
             extract_document_text_professionally,
             file_bytes,
             filename,
             ocr_dpi=INVOICE_REVIEW_OCR_DPI,
         )
+        progress_logger.info(
+            "Invoice review OCR finished: method=%s pages=%s seconds=%.1f",
+            extracted.get("method"),
+            extracted.get("page_count") or (extracted.get("quality") or {}).get("page_count"),
+            time.perf_counter() - ocr_started,
+        )
         raw_text = extracted.get("text", "") or ""
         warnings: List[str] = []
         documents = extract_financial_documents(raw_text)
+        progress_logger.info("Invoice review segmentation finished: documents=%d", len(documents))
         method = "deterministic"
         if not documents:
             from app.infrastructure.ai.ai_extractor import extract_invoice_with_llm, normalize_invoice_result
 
+            progress_logger.info("Invoice review AI boundary fallback started")
+            ai_started = time.perf_counter()
             if not raw_text.strip():
                 raw_text = "[PDF text layer unavailable; inspect the attached PDF directly.]"
             result = await run_in_threadpool(
@@ -836,7 +851,10 @@ async def extract_invoice_documents(
             documents = [document_from_invoice_result(result, extracted.get("page_count"))]
             method = "ai"
             warnings.append("Document boundaries were not detected; the AI result is shown as one document.")
+            progress_logger.info("Invoice review AI boundary fallback finished: seconds=%.1f", time.perf_counter() - ai_started)
         elif filename.lower().endswith(".pdf"):
+            progress_logger.info("Invoice review per-document AI enrichment started: documents=%d", len(documents))
+            ai_started = time.perf_counter()
             method = await run_in_threadpool(
                 _enrich_financial_documents,
                 documents,
@@ -844,10 +862,13 @@ async def extract_invoice_documents(
                 filename,
                 extraction_method=extracted.get("method") or "",
             )
+            progress_logger.info("Invoice review per-document AI enrichment finished: method=%s seconds=%.1f", method, time.perf_counter() - ai_started)
 
         client = None
         references: Dict[str, List[Dict[str, Any]]] = {}
         reference_errors: List[str] = []
+        lookup_started = time.perf_counter()
+        progress_logger.info("Invoice review Dynamics reference lookup started")
         try:
             client = await run_in_threadpool(DataverseClientService.get_instance)
             references, reference_errors = await run_in_threadpool(
@@ -857,6 +878,7 @@ async def extract_invoice_documents(
         except Exception as client_exc:
             warnings.append(f"Dynamics lookups unavailable: {type(client_exc).__name__}")
             logger.warning("Dataverse client is unavailable for document review: %s", client_exc)
+        progress_logger.info("Invoice review Dynamics reference lookup finished: errors=%d seconds=%.1f", len(reference_errors), time.perf_counter() - lookup_started)
 
         operation_matches: Dict[tuple[str, str], Dict[str, Any]] = {}
         for document in documents:
@@ -869,6 +891,8 @@ async def extract_invoice_documents(
                 str(container_number or "").strip().upper(),
             )
             if match_key not in operation_matches:
+                match_started = time.perf_counter()
+                progress_logger.info("Invoice review operation match started: unique_reference=%d", len(operation_matches) + 1)
                 try:
                     operation_matches[match_key] = await run_in_threadpool(
                         find_operation_candidates,
@@ -885,10 +909,12 @@ async def extract_invoice_documents(
                         "candidates": [],
                         "error": "Operation search failed.",
                     }
+                progress_logger.info("Invoice review operation match finished: status=%s seconds=%.1f", operation_matches[match_key].get("status"), time.perf_counter() - match_started)
             document["operation_match"] = copy.deepcopy(operation_matches[match_key])
             if client:
                 document["dynamics_mapping"] = build_single_invoice_lookup_plan(payload, references, reference_errors)
 
+        progress_logger.info("Invoice review finished: documents=%d unique_references=%d seconds=%.1f", len(documents), len(operation_matches), time.perf_counter() - request_started)
         return FinancialDocumentsResponse(
             success=True,
             filename=filename,
@@ -898,7 +924,7 @@ async def extract_invoice_documents(
             warnings=warnings,
         )
     except Exception as exc:
-        logger.exception("Financial document extraction failed")
+        logger.exception("Invoice review failed after %.1fs", time.perf_counter() - request_started)
         return FinancialDocumentsResponse(success=False, error=str(exc))
 
 
@@ -964,12 +990,18 @@ def _enrich_scanned_document(document: Dict[str, Any], file_bytes: bytes, filena
 
     page_bytes = _pdf_page_subset(file_bytes, document["source_pages"])
     prompt_text = "Scanned financial invoice. Extract its printed header, vendor tax registration, every charge, currency, subtotal, tax, and payable total."
+    ai_started = time.perf_counter()
+    progress_logger.info("Invoice review Gemini extraction started: pages=%s", document["source_pages"])
     ai_result = extract_invoice_with_llm(prompt_text, file_bytes=page_bytes, filename=filename)
+    progress_logger.info("Invoice review Gemini extraction finished: pages=%s seconds=%.1f", document["source_pages"], time.perf_counter() - ai_started)
     ai_result = normalize_invoice_result(ai_result, prompt_text, filename=filename, file_bytes=page_bytes)
     ai_document = document_from_invoice_result(ai_result, len(document["source_pages"]))
     _merge_financial_ai_result(document, ai_document)
     if any(re.search(r"[\u0600-\u06FF]", charge.get("description", "")) for charge in document["charges"]):
+        progress_logger.info("Invoice review Arabic charge labels started: pages=%s", document["source_pages"])
+        labels_started = time.perf_counter()
         _enrich_arabic_charge_labels(document, page_bytes)
+        progress_logger.info("Invoice review Arabic charge labels finished: pages=%s seconds=%.1f", document["source_pages"], time.perf_counter() - labels_started)
 
 
 def _enrich_arabic_charge_labels(document: Dict[str, Any], page_bytes: bytes) -> None:
