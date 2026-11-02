@@ -804,7 +804,11 @@ async def extract_invoice(
         if key in _IDEMPOTENT_RESULTS:
             return _IDEMPOTENT_RESULTS[key]
         response = await _extract_invoice_once(**args)
-        if response.success and not response.dataverse_error:
+        has_failed_dataverse_result = any(
+            result.get("success") is False
+            for result in response.dataverse_results or []
+        )
+        if response.success and not response.dataverse_error and not has_failed_dataverse_result:
             if len(_IDEMPOTENT_RESULTS) >= _IDEMPOTENT_LIMIT:
                 _IDEMPOTENT_RESULTS.pop(next(iter(_IDEMPOTENT_RESULTS)))
             _IDEMPOTENT_RESULTS[key] = response
@@ -1177,6 +1181,27 @@ def _reviewed_pdf_pages(file_bytes: bytes, reviewed_data: Dict[str, Any]) -> Lis
         source.close()
 
 
+def _sea_freight_route_bindings(
+    service_id: str,
+    services: List[Dict[str, Any]],
+    origin_id: Optional[str],
+    destination_id: Optional[str],
+) -> Dict[str, str]:
+    service_name = next(
+        (str(service.get("xollsp_name") or "") for service in services
+         if str(service.get("xollsp_servicedefinitionid") or "") == service_id),
+        "",
+    )
+    if service_name.strip().casefold() != "sea freight":
+        return {}
+    if not origin_id:
+        raise ValueError("Sea Freight cost lines require an Origin on the selected operation.")
+    bindings = {"xollsp_From@odata.bind": f"/xollsp_addresses({origin_id})"}
+    if destination_id:
+        bindings["xollsp_To@odata.bind"] = f"/xollsp_addresses({destination_id})"
+    return bindings
+
+
 def _merge_financial_ai_result(document: Dict[str, Any], ai_document: Dict[str, Any]) -> None:
     stable_fields = ("document_reference", "vendor_name", "vendor_vat_number", "invoice_date", "bill_of_lading", "container_number")
     for field in stable_fields:
@@ -1278,6 +1303,8 @@ async def _extract_invoice_once(
         resolved_op_code = None
         resolved_op_bl = current_bl
         op_bl_number = current_bl
+        resolved_origin_id = None
+        resolved_destination_id = None
         is_master = True
         tariff_quote_id = None
         
@@ -1324,7 +1351,7 @@ async def _extract_invoice_once(
                 filter_str = " and ".join(conditions)
                 url = (
                     "mesco_operations?"
-                    "$select=mesco_operationid,mesco_code,mesco_bltype,mesco_masterblno,mesco_xollsp_TariffQuote"
+                    "$select=mesco_operationid,mesco_code,mesco_bltype,mesco_masterblno,mesco_xollsp_TariffQuote,_mesco_origin_value,_mesco_destination_value"
                     f"&$filter={filter_str}&$top=1"
                 )
                 resp = client.get(url)
@@ -1353,6 +1380,8 @@ async def _extract_invoice_once(
                     resolved_op_bl = op.get("mesco_masterblno")
                     is_master = op.get("mesco_bltype") == 886150001
                     op_bl_number = resolved_op_bl
+                    resolved_origin_id = op.get("_mesco_origin_value")
+                    resolved_destination_id = op.get("_mesco_destination_value")
                     if op.get("_mesco_xollsp_tariffquote_value"):
                         tariff_quote_id = op["_mesco_xollsp_tariffquote_value"]
                     break
@@ -1365,7 +1394,7 @@ async def _extract_invoice_once(
         # Fetch operation details if not resolved yet (e.g. if operation_id was passed explicitly)
         if resolved_op_id and client and not resolved_op_code:
             try:
-                op_url = f"mesco_operations({resolved_op_id})?$select=mesco_code,mesco_bltype,mesco_masterblno,mesco_xollsp_TariffQuote"
+                op_url = f"mesco_operations({resolved_op_id})?$select=mesco_code,mesco_bltype,mesco_masterblno,mesco_xollsp_TariffQuote,_mesco_origin_value,_mesco_destination_value"
                 op_resp = client.get(op_url)
                 if op_resp.status_code == 200:
                     op_data = op_resp.json()
@@ -1373,6 +1402,8 @@ async def _extract_invoice_once(
                     resolved_op_bl = op_data.get("mesco_masterblno")
                     op_bl_number = resolved_op_bl
                     is_master = op_data.get("mesco_bltype") == 886150001
+                    resolved_origin_id = op_data.get("_mesco_origin_value")
+                    resolved_destination_id = op_data.get("_mesco_destination_value")
                     if op_data.get("_mesco_xollsp_tariffquote_value"):
                         tariff_quote_id = op_data["_mesco_xollsp_tariffquote_value"]
             except Exception as metadata_err:
@@ -1453,7 +1484,6 @@ async def _extract_invoice_once(
                     single_references.get("currencies") or [],
                     float(currency_resolution.get("exchange_rate") or 1.0),
                 )
-
                 # Bind a chosen operation container, or create one from the
                 # reviewed container number when the operation did not exist
                 # at extract time.
@@ -1539,6 +1569,14 @@ async def _extract_invoice_once(
                     
                     # Bind lookups
                     payload["xollsp_LogisticService@odata.bind"] = f"/xollsp_servicedefinitions({matched_srv})"
+                    payload.update(
+                        _sea_freight_route_bindings(
+                            str(matched_srv),
+                            single_references.get("services", []),
+                            resolved_origin_id,
+                            resolved_destination_id,
+                        )
+                    )
                     payload["transactioncurrencyid@odata.bind"] = f"/transactioncurrencies({item_currency_id})"
                     payload["xollsp_Currency@odata.bind"] = f"/transactioncurrencies({item_currency_id})"
                     payload["mesco_invoicevendor_shippingline@odata.bind"] = f"/mesco_shippinglines({item_vendor_id})"

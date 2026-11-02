@@ -270,6 +270,36 @@ def test_idempotency_key_returns_first_posting(monkeypatch):
     assert first is second and other is not first
 
 
+def test_idempotency_key_does_not_cache_failed_cost_line_results(monkeypatch):
+    from app.api.routers import invoices
+    from app.api.schemas import InvoiceExtractResponse
+
+    calls = []
+
+    async def fake_once(**kwargs):
+        calls.append(kwargs)
+        return InvoiceExtractResponse(
+            success=True,
+            dataverse_results=[{"success": False, "error": "origin required"}],
+        )
+
+    monkeypatch.setattr(invoices, "_extract_invoice_once", fake_once)
+    invoices._IDEMPOTENT_RESULTS.clear()
+    common = dict(
+        file=None,
+        operation_id="op",
+        current_bl=None,
+        post_to_dataverse=True,
+        reviewed_json="{}",
+        llm_provider=None,
+        llm_model=None,
+        idempotency_key="failed-cost-line",
+    )
+    asyncio.run(invoices.extract_invoice(**common))
+    asyncio.run(invoices.extract_invoice(**common))
+    assert len(calls) == 2
+
+
 def test_without_key_each_call_runs(monkeypatch):
     from app.api.routers import invoices
     from app.api.schemas import InvoiceExtractResponse
@@ -286,6 +316,17 @@ def test_without_key_each_call_runs(monkeypatch):
     asyncio.run(invoices.extract_invoice(**common))
     asyncio.run(invoices.extract_invoice(**common))
     assert len(calls) == 2
+
+
+def test_sea_freight_cost_line_inherits_route_from_selected_operation():
+    from app.api.routers.invoices import _sea_freight_route_bindings
+
+    services = [{"xollsp_servicedefinitionid": "sea", "xollsp_name": "Sea Freight"}]
+    assert _sea_freight_route_bindings("sea", services, "origin-id", "destination-id") == {
+        "xollsp_From@odata.bind": "/xollsp_addresses(origin-id)",
+        "xollsp_To@odata.bind": "/xollsp_addresses(destination-id)",
+    }
+    assert _sea_freight_route_bindings("other", services, "origin-id", None) == {}
 
 
 def test_reviewed_invoice_post_ocr_scopes_to_its_source_page(monkeypatch):
