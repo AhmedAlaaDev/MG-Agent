@@ -773,8 +773,9 @@ async def extract_invoice(
     reviewed_json: Optional[str] = Form(
         None,
         description=(
-            "Extraction payload returned by an earlier dry run. When supplied the AI step is "
-            "skipped and exactly this payload is posted, so the user posts what they reviewed."
+            "Extraction payload returned by an earlier dry run. When supplied, "
+            "OCR and AI are skipped and exactly this payload is posted, so the "
+            "user posts what they reviewed."
         ),
     ),
     llm_provider: Optional[LlmProviderQuery] = Form(
@@ -940,6 +941,12 @@ async def extract_invoice_documents(
             )
             progress_logger.info("Invoice review per-document AI enrichment finished: method=%s seconds=%.1f", method, time.perf_counter() - ai_started)
 
+        for document in documents:
+            printed_currency = _printed_amount_words_currency(raw_text, document.get("source_pages") or [])
+            if printed_currency:
+                document["payable_currency"] = printed_currency
+                document["currency_source"] = "printed amount in words"
+
         client = None
         references: Dict[str, List[Dict[str, Any]]] = {}
         reference_errors: List[str] = []
@@ -1002,6 +1009,24 @@ async def extract_invoice_documents(
     except Exception as exc:
         logger.exception("Invoice review failed after %.1fs", time.perf_counter() - request_started)
         return FinancialDocumentsResponse(success=False, error=str(exc))
+
+
+def _printed_amount_words_currency(raw_text: str, source_pages: List[int]) -> Optional[str]:
+    currencies: set[str] = set()
+    sections = re.split(r"(?m)^--- PAGE (\d+) ---\s*$", raw_text)
+    for index in range(1, len(sections), 2):
+        if int(sections[index]) not in source_pages:
+            continue
+        for line in sections[index + 1].splitlines():
+            match = re.search(
+                r"\b(?:only|amount\s+in\s+words?)\b.{0,160}\b(euros?|dollars?|egyptian\s+pounds?)\b",
+                line,
+                flags=re.IGNORECASE,
+            )
+            if match:
+                word = match.group(1).lower()
+                currencies.add("EUR" if word.startswith("euro") else "USD" if word.startswith("dollar") else "EGP")
+    return next(iter(currencies)) if len(currencies) == 1 else None
 
 
 def _financial_document_needs_ai(document: Dict[str, Any]) -> bool:
@@ -1188,10 +1213,16 @@ async def _extract_invoice_once(
         if file:
             file_bytes = await file.read()
             filename = file.filename
+        else:
+            return InvoiceExtractResponse(success=False, error="No invoice file provided.")
 
-            # Always read the source document. Browser/third-party JSON still
-            # needs deterministic label validation (Ref vs Invoice, Client vs
-            # Consignee) and operation-scoped table filtering.
+        try:
+            reviewed_data = _parse_reviewed_payload(reviewed_json)
+        except ValueError as reviewed_exc:
+            return InvoiceExtractResponse(success=False, error=str(reviewed_exc))
+
+        raw_text = ""
+        if reviewed_data is None:
             extracted = extract_document_text_professionally(file_bytes, filename)
             raw_text = extracted.get("text", "")
             if not raw_text.strip():
@@ -1199,13 +1230,6 @@ async def _extract_invoice_once(
                     raw_text = "[PDF text layer unavailable; inspect the attached PDF directly.]"
                 else:
                     return InvoiceExtractResponse(success=False, error="No text extracted from file.")
-        else:
-            return InvoiceExtractResponse(success=False, error="No invoice file provided.")
-        
-        try:
-            reviewed_data = _parse_reviewed_payload(reviewed_json)
-        except ValueError as reviewed_exc:
-            return InvoiceExtractResponse(success=False, error=str(reviewed_exc))
 
         if reviewed_data is not None:
             extracted_data = reviewed_data

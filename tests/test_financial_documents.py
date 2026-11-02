@@ -141,7 +141,7 @@ def test_multi_page_invoice_is_not_split():
     reason="Tesseract is not available",
 )
 def test_saco_scanned_pdf_regression_keeps_three_invoice_boundaries_and_source_pages():
-    from app.api.routers.invoices import INVOICE_REVIEW_OCR_DPI
+    from app.api.routers.invoices import INVOICE_REVIEW_OCR_DPI, _printed_amount_words_currency
     from app.infrastructure.pdf.pdf_extractor import extract_pdf_text_professionally
 
     extracted = extract_pdf_text_professionally(
@@ -161,6 +161,7 @@ def test_saco_scanned_pdf_regression_keeps_three_invoice_boundaries_and_source_p
         ("GCHAM26070744", "TEMU5391541"),
         ("GCHAM26070744", "TEMU5391541"),
     ]
+    assert _printed_amount_words_currency(extracted["text"], documents[1]["source_pages"]) == "EUR"
 
 
 def test_invoice_payload_posts_cost_lines_in_payable_currency():
@@ -285,6 +286,32 @@ def test_without_key_each_call_runs(monkeypatch):
     asyncio.run(invoices.extract_invoice(**common))
     asyncio.run(invoices.extract_invoice(**common))
     assert len(calls) == 2
+
+
+def test_reviewed_invoice_post_uses_selected_values_without_repeating_pdf_ocr(monkeypatch):
+    import io
+    import json
+
+    from fastapi import UploadFile
+    from app.api.routers import invoices
+    from app.infrastructure.dataverse.client_service import DataverseClientService
+
+    def unexpected_ocr(*_args, **_kwargs):
+        raise AssertionError("Reviewed submission must not OCR the source PDF again")
+
+    def unavailable_client(*_args, **_kwargs):
+        raise RuntimeError("Dataverse unavailable in this test")
+
+    monkeypatch.setattr(invoices, "extract_document_text_professionally", unexpected_ocr)
+    monkeypatch.setattr(DataverseClientService, "get_instance", unavailable_client)
+    reviewed = {"vendor_invoice_number": "INV-TEST-1", "currency": "EUR", "line_items": []}
+    response = asyncio.run(invoices._extract_invoice_once(
+        file=UploadFile(file=io.BytesIO(b"%PDF-reviewed"), filename="reviewed.pdf"),
+        operation_id=None, current_bl=None, post_to_dataverse=False,
+        reviewed_json=json.dumps(reviewed), llm_provider=None, llm_model=None,
+    ))
+    assert response.success is True
+    assert response.data["vendor_invoice_number"] == "INV-TEST-1"
 
 
 def test_carrier_prefix_glued_to_bl_matches_both_ways():

@@ -37,6 +37,8 @@ extraction and polls `GET /extract/invoice/documents/jobs/{job_id}` for the resu
 The existing synchronous `POST /extract/invoice/documents` remains available.
 Jobs run in the single production worker; completed results expire after 15
 minutes, and an in-progress job is lost if the worker restarts.
+Posting reviewed data to `POST /extract/invoice` uses the submitted charge lines
+without repeating PDF OCR or Gemini extraction.
 
 ## Excel
 
