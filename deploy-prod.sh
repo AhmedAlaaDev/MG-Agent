@@ -87,10 +87,16 @@ if docker inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
   PREVIOUS_IMAGE="$(docker inspect --format '{{.Config.Image}}' "$CONTAINER_NAME")"
 fi
 
-docker build \
-  --label "org.opencontainers.image.revision=$EXPECTED_SHA" \
-  --tag "$IMAGE_NAME:$IMAGE_TAG" \
-  "$SCRIPT_DIR"
+# Validation and deployment run on the same named agent and Docker daemon.
+BUILT_REVISION="$(docker image inspect \
+  --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' \
+  "$IMAGE_NAME:$IMAGE_TAG" 2>/dev/null || true)"
+if [[ "$BUILT_REVISION" != "$EXPECTED_SHA" ]]; then
+  docker build \
+    --label "org.opencontainers.image.revision=$EXPECTED_SHA" \
+    --tag "$IMAGE_NAME:$IMAGE_TAG" \
+    "$SCRIPT_DIR"
+fi
 
 export IMAGE_TAG
 if ! run_extractor_compose up --detach --no-deps extractor; then

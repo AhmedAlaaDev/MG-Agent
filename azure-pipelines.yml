@@ -23,12 +23,17 @@ stages:
 
           - script: |
               set -euo pipefail
-              python3 -m venv "$(Agent.TempDirectory)/mgopbl-extractor-venv"
-              source "$(Agent.TempDirectory)/mgopbl-extractor-venv/bin/activate"
-              python -m pip install --upgrade pip
-              pip install -r requirements.txt -r requirements-dev.txt
-              pytest
-            displayName: Install dependencies and run tests
+              image="mgopbl-extractor:$(Build.SourceVersion)"
+              docker build \
+                --label "org.opencontainers.image.revision=$(Build.SourceVersion)" \
+                --tag "$image" \
+                .
+              docker run --rm --user 0 \
+                --volume "$(Build.SourcesDirectory)/tests/test_fixtures/saco_three_invoices_2026.pdf:/app/tests/test_fixtures/saco_three_invoices_2026.pdf:ro" \
+                --entrypoint sh \
+                "$image" \
+                -c "python -m pip install --no-cache-dir -r requirements-dev.txt && python -m pytest tests/test_financial_documents.py"
+            displayName: Build image and run invoice regression
 
   - stage: DeployProduction
     displayName: Deploy extractor to production
