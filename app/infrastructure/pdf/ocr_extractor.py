@@ -11,6 +11,11 @@ from PIL import Image, ImageOps
 from app.core.config import settings
 from app.infrastructure.pdf.pdf_extractor import normalize_text
 
+_HEADER_END_FRACTION = 0.28
+_BODY_START_FRACTION = 0.22
+_SPARSE_OCR_WORD_THRESHOLD = 40
+_SPARSE_OCR_CONFIDENCE_THRESHOLD = 45
+
 
 if settings.tesseract_cmd:
     pytesseract.pytesseract.tesseract_cmd = settings.tesseract_cmd
@@ -28,6 +33,15 @@ elif os.name == "nt":
 class OcrPageResult:
     page: int
     text: str
+    word_count: int
+    average_confidence: float
+
+
+@dataclass
+class OcrPassResult:
+    text: str
+    header_text: str
+    body_text: str
     word_count: int
     average_confidence: float
 
@@ -62,34 +76,73 @@ def _ocr_text(image: Image.Image, psm: int) -> str:
     )
 
 
-def _ocr_data_confidence(image: Image.Image, psm: int) -> Tuple[int, float]:
+def _ocr_line_records(data: Dict[str, Any]) -> List[Tuple[int, str]]:
+    groups: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+    for word, block, paragraph, line, top in zip(
+        data["text"],
+        data["block_num"],
+        data["par_num"],
+        data["line_num"],
+        data["top"],
+    ):
+        word = str(word).strip()
+        if not word:
+            continue
+        try:
+            top_value = int(top)
+        except (TypeError, ValueError):
+            top_value = 0
+        group_key = (int(block), int(paragraph), int(line))
+        group = groups.setdefault(group_key, {"words": [], "tops": []})
+        group["words"].append(word)
+        group["tops"].append(top_value)
+    return [
+        (min(group["tops"]), " ".join(group["words"]))
+        for group in groups.values()
+    ]
+
+
+def _ocr_confidence(data: Dict[str, Any]) -> Tuple[int, float]:
+    confidences: List[float] = []
+    word_count = 0
+    for word, confidence in zip(data["text"], data["conf"]):
+        if not str(word).strip():
+            continue
+        try:
+            confidence_value = float(confidence)
+        except (TypeError, ValueError):
+            continue
+        if confidence_value >= 25:
+            word_count += 1
+        if confidence_value >= 0:
+            confidences.append(confidence_value)
+    average_confidence = (
+        round(sum(confidences) / len(confidences), 2) if confidences else 0.0
+    )
+    return word_count, average_confidence
+
+
+def _ocr_pass(image: Image.Image, psm: int) -> OcrPassResult:
     data = pytesseract.image_to_data(
         image,
         lang=settings.tesseract_lang,
         config=f"--oem 3 --psm {psm}",
         output_type=pytesseract.Output.DICT,
     )
-    confs = []
-    word_count = 0
-    for txt, conf in zip(data.get("text", []), data.get("conf", [])):
-        if not str(txt).strip():
-            continue
-        try:
-            c = float(conf)
-        except Exception:
-            c = -1
-        if c >= 25:
-            word_count += 1
-        if c >= 0:
-            confs.append(c)
-    avg = round(sum(confs) / len(confs), 2) if confs else 0.0
-    return word_count, avg
+    lines = _ocr_line_records(data)
+    word_count, average_confidence = _ocr_confidence(data)
+    return OcrPassResult(
+        text="\n".join(text for _, text in lines),
+        header_text="\n".join(text for top, text in lines if top < image.height * _HEADER_END_FRACTION),
+        body_text="\n".join(text for top, text in lines if top >= image.height * _BODY_START_FRACTION),
+        word_count=word_count,
+        average_confidence=average_confidence,
+    )
 
 
-def _orientation_score(image: Image.Image) -> Tuple[float, str]:
-    text = _ocr_text(image, psm=6)
-    words, confidence = _ocr_data_confidence(image, psm=6)
-    normalized = text.upper()
+def _orientation_score(image: Image.Image) -> Tuple[float, OcrPassResult]:
+    ocr_pass = _ocr_pass(image, psm=6)
+    normalized = ocr_pass.text.upper()
     anchors = sum(
         bool(re.search(pattern, normalized))
         for pattern in (
@@ -100,43 +153,53 @@ def _orientation_score(image: Image.Image) -> Tuple[float, str]:
             r"\b[A-Z]{4}\d{7}\b",
         )
     )
-    return confidence + min(words, 100) * 0.05 + anchors * 8, text
+    score = (
+        ocr_pass.average_confidence
+        + min(ocr_pass.word_count, 100) * 0.05
+        + anchors * 8
+    )
+    return score, ocr_pass
 
 
-def _best_ocr_orientation(image: Image.Image) -> Tuple[Image.Image, str]:
+def _best_ocr_orientation(image: Image.Image) -> Tuple[Image.Image, OcrPassResult]:
     rotated = image.rotate(180, expand=True)
-    upright_score, upright_text = _orientation_score(image)
-    rotated_score, rotated_text = _orientation_score(rotated)
-    return (rotated, rotated_text) if rotated_score > upright_score else (image, upright_text)
+    upright_score, upright_pass = _orientation_score(image)
+    rotated_score, rotated_pass = _orientation_score(rotated)
+    if rotated_score > upright_score:
+        return rotated, rotated_pass
+    return image, upright_pass
 
 
 def ocr_page(image: Image.Image, page_no: int) -> OcrPageResult:
     processed = preprocess_for_ocr(image)
 
-    processed, orientation_text = _best_ocr_orientation(processed)
+    processed, orientation_pass = _best_ocr_orientation(processed)
 
-    width, height = processed.size
-    header = processed.crop((0, 0, width, int(height * 0.28)))
-    body = processed.crop((0, int(height * 0.22), width, height))
+    full_page_pass = _ocr_pass(processed, psm=4)
+    full_text_11 = ""
+    if (
+        full_page_pass.word_count < _SPARSE_OCR_WORD_THRESHOLD
+        or full_page_pass.average_confidence < _SPARSE_OCR_CONFIDENCE_THRESHOLD
+    ):
+        full_text_11 = _ocr_text(processed, psm=11)
 
-    header_text = _ocr_text(header, psm=6)
-    body_text = _ocr_text(body, psm=4)
-    full_text_4 = _ocr_text(processed, psm=4)
-    full_text_6 = orientation_text
-    full_text_11 = _ocr_text(processed, psm=11)
-    wc4, conf4 = _ocr_data_confidence(processed, psm=4)
-    wc6, conf6 = _ocr_data_confidence(processed, psm=6)
-
-    best_full_text = full_text_4 if conf4 >= conf6 else full_text_6
-    word_count = max(wc4, wc6)
-    avg_conf = max(conf4, conf6)
+    best_full_text = (
+        full_page_pass.text
+        if full_page_pass.average_confidence >= orientation_pass.average_confidence
+        else orientation_pass.text
+    )
+    word_count = max(full_page_pass.word_count, orientation_pass.word_count)
+    avg_conf = max(
+        full_page_pass.average_confidence,
+        orientation_pass.average_confidence,
+    )
 
     merged = "\n".join(
         [
             "[OCR HEADER PSM6]",
-            header_text,
+            orientation_pass.header_text,
             "[OCR BODY PSM4]",
-            body_text,
+            full_page_pass.body_text,
             "[OCR FULL PAGE BEST]",
             best_full_text,
             "[OCR FULL PAGE SPARSE]",

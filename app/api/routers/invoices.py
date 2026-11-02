@@ -19,6 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from pydantic import BaseModel
 from PIL import Image
+from starlette.concurrency import run_in_threadpool
 
 from app.infrastructure.dataverse.client_service import DataverseClientService, RetryConfig
 from app.infrastructure.dataverse.uploader import (
@@ -801,7 +802,11 @@ async def extract_invoice_documents(
     try:
         file_bytes = await file.read()
         filename = file.filename or "upload.pdf"
-        extracted = extract_document_text_professionally(file_bytes, filename)
+        extracted = await run_in_threadpool(
+            extract_document_text_professionally,
+            file_bytes,
+            filename,
+        )
         raw_text = extracted.get("text", "") or ""
         warnings: List[str] = []
         documents = extract_financial_documents(raw_text)
@@ -811,13 +816,25 @@ async def extract_invoice_documents(
 
             if not raw_text.strip():
                 raw_text = "[PDF text layer unavailable; inspect the attached PDF directly.]"
-            result = extract_invoice_with_llm(raw_text, file_bytes=file_bytes, filename=filename)
-            result = normalize_invoice_result(result, raw_text, filename=filename, file_bytes=file_bytes)
+            result = await run_in_threadpool(
+                extract_invoice_with_llm,
+                raw_text,
+                file_bytes=file_bytes,
+                filename=filename,
+            )
+            result = await run_in_threadpool(
+                normalize_invoice_result,
+                result,
+                raw_text,
+                filename=filename,
+                file_bytes=file_bytes,
+            )
             documents = [document_from_invoice_result(result, extracted.get("page_count"))]
             method = "ai"
             warnings.append("Document boundaries were not detected; the AI result is shown as one document.")
         elif filename.lower().endswith(".pdf"):
-            method = _enrich_financial_documents(
+            method = await run_in_threadpool(
+                _enrich_financial_documents,
                 documents,
                 file_bytes,
                 filename,
@@ -828,8 +845,11 @@ async def extract_invoice_documents(
         references: Dict[str, List[Dict[str, Any]]] = {}
         reference_errors: List[str] = []
         try:
-            client = DataverseClientService.get_instance()
-            references, reference_errors = fetch_single_invoice_reference_data(client)
+            client = await run_in_threadpool(DataverseClientService.get_instance)
+            references, reference_errors = await run_in_threadpool(
+                fetch_single_invoice_reference_data,
+                client,
+            )
         except Exception as client_exc:
             warnings.append(f"Dynamics lookups unavailable: {type(client_exc).__name__}")
             logger.warning("Dataverse client is unavailable for document review: %s", client_exc)
@@ -838,7 +858,8 @@ async def extract_invoice_documents(
             payload = to_invoice_payload(document)
             document["invoice_payload"] = payload
             try:
-                document["operation_match"] = find_operation_candidates(
+                document["operation_match"] = await run_in_threadpool(
+                    find_operation_candidates,
                     client,
                     document.get("bill_of_lading"),
                     container_number=document.get("container_number"),
