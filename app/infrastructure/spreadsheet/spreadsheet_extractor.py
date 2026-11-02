@@ -1026,12 +1026,21 @@ def extract_spreadsheet_text_professionally(file_bytes: bytes, filename: str) ->
     raise ValueError(f"Unsupported spreadsheet type: {ext}")
 
 
-def extract_document_text_professionally(file_bytes: bytes, filename: str, force_ocr: bool = False) -> Dict[str, Any]:
+def extract_document_text_professionally(
+    file_bytes: bytes,
+    filename: str,
+    force_ocr: bool = False,
+    ocr_dpi: Optional[int] = None,
+) -> Dict[str, Any]:
     from app.infrastructure.pdf.pdf_extractor import extract_pdf_text_professionally
 
     ext = _file_extension(filename)
     if ext == ".pdf":
-        result = extract_pdf_text_professionally(file_bytes, force_ocr=force_ocr)
+        result = extract_pdf_text_professionally(
+            file_bytes,
+            force_ocr=force_ocr,
+            ocr_dpi=ocr_dpi,
+        )
         result["source_file_type"] = "pdf"
         return result
     if ext in SUPPORTED_SPREADSHEET_EXTENSIONS:

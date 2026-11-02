@@ -28,6 +28,10 @@ Allowed model ids are listed in `app.core.config.GEMINI_MODELS` and exposed at `
 | `NATIVE_MIN_CHARS` | `600` | Below this, native PDF text is treated as too sparse → OCR |
 | `NATIVE_MIN_FIELD_HITS` | `5` | Label hits required to trust native text |
 
+`POST /extract/invoice/documents` uses 200 DPI for scanned-PDF preview OCR to
+keep document segmentation responsive. Other PDF routes use `OCR_DPI`. Gemini
+enrichment for scanned invoices receives the original PDF pages.
+
 ## Excel
 
 | Variable | Default | Purpose |

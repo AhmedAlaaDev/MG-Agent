@@ -146,7 +146,11 @@ def extract_native_pdf_text(pdf_bytes: bytes) -> NativeExtractionResult:
     )
 
 
-def extract_pdf_text_professionally(pdf_bytes: bytes, force_ocr: bool = False) -> dict:
+def extract_pdf_text_professionally(
+    pdf_bytes: bytes,
+    force_ocr: bool = False,
+    ocr_dpi: Optional[int] = None,
+) -> dict:
     from app.infrastructure.pdf.ocr_extractor import ocr_pdf
 
     native = extract_native_pdf_text(pdf_bytes)
@@ -164,7 +168,7 @@ def extract_pdf_text_professionally(pdf_bytes: bytes, force_ocr: bool = False) -
         }
 
     try:
-        ocr = ocr_pdf(pdf_bytes)
+        ocr = ocr_pdf(pdf_bytes, dpi=ocr_dpi)
     except Exception as exc:
         # Serverless deployments may not have a system Tesseract binary. Keep
         # the native text and let Gemini inspect the original PDF bytes instead

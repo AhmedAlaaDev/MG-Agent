@@ -101,6 +101,7 @@ from app.api.schemas import FinancialDocumentsResponse, InvoiceExtractResponse, 
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+INVOICE_REVIEW_OCR_DPI = 200
 
 def _extract_wecan_excel_invoice(file_bytes: bytes, filename: str) -> Dict[str, Any]:
     """Deterministically parse a legacy WE-CAN .xls/.xlsx invoice workbook."""
@@ -806,6 +807,7 @@ async def extract_invoice_documents(
             extract_document_text_professionally,
             file_bytes,
             filename,
+            ocr_dpi=INVOICE_REVIEW_OCR_DPI,
         )
         raw_text = extracted.get("text", "") or ""
         warnings: List[str] = []

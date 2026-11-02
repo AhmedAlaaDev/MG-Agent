@@ -141,9 +141,13 @@ def test_multi_page_invoice_is_not_split():
     reason="Tesseract is not available",
 )
 def test_saco_scanned_pdf_regression_keeps_three_invoice_boundaries_and_source_pages():
+    from app.api.routers.invoices import INVOICE_REVIEW_OCR_DPI
     from app.infrastructure.pdf.pdf_extractor import extract_pdf_text_professionally
 
-    extracted = extract_pdf_text_professionally(SACO_SCAN_PDF.read_bytes())
+    extracted = extract_pdf_text_professionally(
+        SACO_SCAN_PDF.read_bytes(),
+        ocr_dpi=INVOICE_REVIEW_OCR_DPI,
+    )
     documents = extract_financial_documents(extracted["text"])
     assert [document["document_reference"] for document in documents] == [
         "INV-2026-24983", "INV-2026-24022", "INV-2026-24020",

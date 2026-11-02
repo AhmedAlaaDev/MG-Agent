@@ -1,7 +1,7 @@
 import os
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import fitz
 import numpy as np
@@ -133,8 +133,16 @@ def _ocr_pass(image: Image.Image, psm: int) -> OcrPassResult:
     word_count, average_confidence = _ocr_confidence(data)
     return OcrPassResult(
         text="\n".join(text for _, text in lines),
-        header_text="\n".join(text for top, text in lines if top < image.height * _HEADER_END_FRACTION),
-        body_text="\n".join(text for top, text in lines if top >= image.height * _BODY_START_FRACTION),
+        header_text="\n".join(
+            text
+            for top, text in lines
+            if top < image.height * _HEADER_END_FRACTION
+        ),
+        body_text="\n".join(
+            text
+            for top, text in lines
+            if top >= image.height * _BODY_START_FRACTION
+        ),
         word_count=word_count,
         average_confidence=average_confidence,
     )
@@ -215,8 +223,11 @@ def ocr_page(image: Image.Image, page_no: int) -> OcrPageResult:
     )
 
 
-def ocr_pdf(pdf_bytes: bytes) -> Dict[str, Any]:
-    images = render_pdf_pages(pdf_bytes, dpi=settings.ocr_dpi)
+def ocr_pdf(pdf_bytes: bytes, dpi: Optional[int] = None) -> Dict[str, Any]:
+    images = render_pdf_pages(
+        pdf_bytes,
+        dpi=dpi if dpi is not None else settings.ocr_dpi,
+    )
     results = [ocr_page(img, i) for i, img in enumerate(images, start=1)]
     merged = "\n\n".join(f"--- PAGE {r.page} ---\n{r.text}" for r in results)
     avg = round(sum(r.average_confidence for r in results) / len(results), 2) if results else 0.0
