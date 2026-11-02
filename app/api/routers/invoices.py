@@ -1161,6 +1161,22 @@ def _pdf_page_subset(file_bytes: bytes, page_numbers: List[int]) -> bytes:
         source.close()
 
 
+def _reviewed_pdf_pages(file_bytes: bytes, reviewed_data: Dict[str, Any]) -> List[int]:
+    import fitz
+
+    source_pages = reviewed_data.get("source_pages")
+    if not isinstance(source_pages, list) or not source_pages:
+        return []
+    if any(type(page) is not int or page < 1 for page in source_pages):
+        return []
+    page_numbers = list(dict.fromkeys(source_pages))
+    source = fitz.open(stream=file_bytes, filetype="pdf")
+    try:
+        return page_numbers if all(page <= len(source) for page in page_numbers) else []
+    finally:
+        source.close()
+
+
 def _merge_financial_ai_result(document: Dict[str, Any], ai_document: Dict[str, Any]) -> None:
     stable_fields = ("document_reference", "vendor_name", "vendor_vat_number", "invoice_date", "bill_of_lading", "container_number")
     for field in stable_fields:
@@ -1230,6 +1246,15 @@ async def _extract_invoice_once(
                     raw_text = "[PDF text layer unavailable; inspect the attached PDF directly.]"
                 else:
                     return InvoiceExtractResponse(success=False, error="No text extracted from file.")
+        elif str(filename or "").lower().endswith(".pdf"):
+            review_pages = _reviewed_pdf_pages(file_bytes, reviewed_data)
+            reviewed_bytes = _pdf_page_subset(file_bytes, review_pages) if review_pages else file_bytes
+            extracted = extract_document_text_professionally(
+                reviewed_bytes,
+                filename,
+                ocr_dpi=INVOICE_REVIEW_OCR_DPI,
+            )
+            raw_text = extracted.get("text", "") or ""
 
         if reviewed_data is not None:
             extracted_data = reviewed_data

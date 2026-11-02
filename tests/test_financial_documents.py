@@ -288,30 +288,37 @@ def test_without_key_each_call_runs(monkeypatch):
     assert len(calls) == 2
 
 
-def test_reviewed_invoice_post_uses_selected_values_without_repeating_pdf_ocr(monkeypatch):
+def test_reviewed_invoice_post_ocr_scopes_to_its_source_page(monkeypatch):
     import io
     import json
 
     from fastapi import UploadFile
     from app.api.routers import invoices
     from app.infrastructure.dataverse.client_service import DataverseClientService
+    import fitz
 
-    def unexpected_ocr(*_args, **_kwargs):
-        raise AssertionError("Reviewed submission must not OCR the source PDF again")
+    observed_page_counts = []
+    original_extractor = invoices.extract_document_text_professionally
+
+    def record_ocr_page_count(source_bytes, filename, **kwargs):
+        with fitz.open(stream=source_bytes, filetype="pdf") as pdf:
+            observed_page_counts.append(len(pdf))
+        return original_extractor(source_bytes, filename, **kwargs)
 
     def unavailable_client(*_args, **_kwargs):
         raise RuntimeError("Dataverse unavailable in this test")
 
-    monkeypatch.setattr(invoices, "extract_document_text_professionally", unexpected_ocr)
+    monkeypatch.setattr(invoices, "extract_document_text_professionally", record_ocr_page_count)
     monkeypatch.setattr(DataverseClientService, "get_instance", unavailable_client)
-    reviewed = {"vendor_invoice_number": "INV-TEST-1", "currency": "EUR", "line_items": []}
+    reviewed = {"vendor_invoice_number": "INV-TEST-1", "currency": "EUR", "line_items": [], "source_pages": [2]}
     response = asyncio.run(invoices._extract_invoice_once(
-        file=UploadFile(file=io.BytesIO(b"%PDF-reviewed"), filename="reviewed.pdf"),
+        file=UploadFile(file=io.BytesIO(SACO_SCAN_PDF.read_bytes()), filename=SACO_SCAN_PDF.name),
         operation_id=None, current_bl=None, post_to_dataverse=False,
         reviewed_json=json.dumps(reviewed), llm_provider=None, llm_model=None,
     ))
     assert response.success is True
     assert response.data["vendor_invoice_number"] == "INV-TEST-1"
+    assert observed_page_counts == [1]
 
 
 def test_carrier_prefix_glued_to_bl_matches_both_ways():
