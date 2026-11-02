@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import tempfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
@@ -919,16 +920,33 @@ def _enrich_financial_documents(
 ) -> str:
     method = "deterministic"
     scan_only = extraction_method == "ocr"
-    for document in documents:
-        if not scan_only and not _financial_document_needs_ai(document):
-            continue
-        try:
-            _enrich_scanned_document(document, file_bytes, filename)
+    documents_to_enrich = [
+        document
+        for document in documents
+        if scan_only or _financial_document_needs_ai(document)
+    ]
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        futures = [
+            executor.submit(_enrich_single_financial_document, document, file_bytes, filename)
+            for document in documents_to_enrich
+        ]
+        if any(future.result() for future in as_completed(futures)):
             method = "ocr+ai" if scan_only else "deterministic+ai"
-        except Exception as ai_exc:
-            logger.warning("AI enrichment failed for source pages %s: %s", document["source_pages"], ai_exc)
-            document["warnings"].append("Some scanned fields need manual review because AI enrichment was unavailable.")
     return method
+
+
+def _enrich_single_financial_document(
+    document: Dict[str, Any],
+    file_bytes: bytes,
+    filename: str,
+) -> bool:
+    try:
+        _enrich_scanned_document(document, file_bytes, filename)
+        return True
+    except Exception as ai_exc:
+        logger.warning("AI enrichment failed for source pages %s: %s", document["source_pages"], ai_exc)
+        document["warnings"].append("Some scanned fields need manual review because AI enrichment was unavailable.")
+        return False
 
 
 def _enrich_scanned_document(document: Dict[str, Any], file_bytes: bytes, filename: str) -> None:
