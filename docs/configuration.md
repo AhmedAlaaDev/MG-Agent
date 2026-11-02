@@ -68,6 +68,10 @@ The container port is `8080`; Docker publishes it only on server loopback at
 `127.0.0.1:8000`. Extraction audit files use the named volume
 `mgopbl-extractor-audit-prod`.
 
+The Vercel Git connection has been disconnected and the Vercel deployment
+configuration has been removed from this repository. Azure `main` is the
+source for production deployments.
+
 Before the first deployment, create the server-owned file
 `/home/deploy/apps/mgopbl-extractor/.env.production` with the required Gemini
 and Dataverse settings from `.env.example`. Keep this file private and outside
