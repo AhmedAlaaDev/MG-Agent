@@ -1183,6 +1183,7 @@ Analyze the raw text and visual layout of the invoice/debit note to extract all 
    - category: exact Category column text
    - item_description: exact Item column text
    - service_description: Description of fee or charge (e.g. OCEAN FREIGHT LCL)
+     For Arabic charge descriptions, provide a concise English translation followed by the exact Arabic text in parentheses. Read the printed words directly; do not substitute a common shipping charge or paraphrase the Arabic source.
    - hsn_sac: HSN/SAC code (e.g. 996521)
    - quantity: Number of units (e.g. 6.174)
    - unit_price: Price per unit (e.g. 102.00)

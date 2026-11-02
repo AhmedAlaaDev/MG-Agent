@@ -160,6 +160,7 @@ cython_debug/
 *.png
 *.jpeg
 !Invoices/**
+!tests/test_fixtures/saco_three_invoices_2026.pdf
 test_azure.py
 upload_audit/
 .vercel

@@ -1,45 +1,54 @@
-# Azure Pipelines configuration for FastAPI BL Extractor
 trigger:
-  - main
+  batch: true
+  branches:
+    include:
+      - main
+
+pr: none
 
 pool:
-  vmImage: 'ubuntu-latest'
+  name: Contabo Live Server
+  demands:
+    - Agent.Name -equals contabo-prod-01
 
-variables:
-  pythonVersion: '3.10'
+stages:
+  - stage: Validate
+    displayName: Validate extractor
+    jobs:
+      - job: Validate
+        steps:
+          - checkout: self
+            clean: true
+            fetchDepth: 1
 
-steps:
-- task: UsePythonVersion@0
-  inputs:
-    versionSpec: '$(pythonVersion)'
-  displayName: 'Use Python $(pythonVersion)'
+          - script: |
+              set -euo pipefail
+              python3 -m venv "$(Agent.TempDirectory)/mgopbl-extractor-venv"
+              source "$(Agent.TempDirectory)/mgopbl-extractor-venv/bin/activate"
+              python -m pip install --upgrade pip
+              pip install -r requirements.txt -r requirements-dev.txt
+              pytest
+            displayName: Install dependencies and run tests
 
-- script: |
-    python -m venv venv
-    source venv/bin/activate
-    python -m pip install --upgrade pip
-    pip install -r requirements.txt
-    pip install -r requirements-dev.txt
-  displayName: 'Install Dependencies'
+  - stage: DeployProduction
+    displayName: Deploy extractor to production
+    dependsOn: Validate
+    condition: >-
+      and(succeeded(), eq(variables['Build.SourceBranch'],
+      'refs/heads/main'), ne(variables['Build.Reason'], 'PullRequest'))
+    jobs:
+      - deployment: DeployProduction
+        displayName: Deploy exact commit to production
+        environment: mg-bl-extractor-production
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                  clean: true
+                  fetchDepth: 1
 
-- script: |
-    source venv/bin/activate
-    pytest
-  displayName: 'Run Tests'
-  continueOnError: true
-
-- task: ArchiveFiles@2
-  inputs:
-    rootFolderOrFile: '$(System.DefaultWorkingDirectory)'
-    includeRootFolder: false
-    archiveType: 'zip'
-    archiveFile: '$(Build.ArtifactStagingDirectory)/$(Build.BuildId).zip'
-    replaceExistingArchive: true
-  displayName: 'Package Application'
-
-- task: PublishBuildArtifacts@1
-  inputs:
-    PathtoPublish: '$(Build.ArtifactStagingDirectory)'
-    ArtifactName: 'drop'
-    publishLocation: 'Container'
-  displayName: 'Publish Artifacts'
+                - bash: |
+                    set -euo pipefail
+                    bash ./deploy-prod.sh "$(Build.SourceVersion)"
+                  displayName: Build and deploy Build.SourceVersion

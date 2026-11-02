@@ -701,6 +701,39 @@ def _direct_spreadsheet_record(rec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return _drop_empty_values(output)
 
 
+def _coerce_extract_file_args(
+    llm_provider: Any,
+    llm_model: Any,
+    post_to_dataverse: Any,
+    download: Any,
+    apply_custom_rules: Any,
+) -> tuple[
+    Optional[LlmProviderQuery],
+    Optional[GeminiModelQuery],
+    bool,
+    bool,
+    bool,
+]:
+    """Resolve values when extract_file is called as a plain Python function.
+
+    FastAPI ``Form(...)`` defaults are Form objects at call time unless the
+    HTTP dependency injector has already replaced them. Calling
+    ``llm_provider.value`` on a Form raises AttributeError and becomes a 500
+    on /extract/house and /extract/master.
+    """
+    if not isinstance(llm_provider, LlmProviderQuery):
+        llm_provider = LlmProviderQuery.gemini
+    if llm_model is not None and not isinstance(llm_model, GeminiModelQuery):
+        llm_model = None
+    if not isinstance(post_to_dataverse, bool):
+        post_to_dataverse = True
+    if not isinstance(download, bool):
+        download = False
+    if not isinstance(apply_custom_rules, bool):
+        apply_custom_rules = True
+    return llm_provider, llm_model, post_to_dataverse, download, apply_custom_rules
+
+
 @router.post(
     "/extract/file",
     response_model=ExtractResponse,
@@ -739,6 +772,14 @@ async def extract_file(
         description="Apply CRM business rules (freight→booking, load type, LCL TEUs, house totals)",
     ),
 ):
+    # When /extract/house or /extract/master call this as a plain function,
+    # unresolved Form()/File() defaults remain FastAPI param objects — not
+    # the enum/bool values FastAPI would inject on a direct HTTP hit.
+    llm_provider, llm_model, post_to_dataverse, download, apply_custom_rules = (
+        _coerce_extract_file_args(
+            llm_provider, llm_model, post_to_dataverse, download, apply_custom_rules
+        )
+    )
     provider_val = llm_provider.value if llm_provider else None
     model_val = llm_model.value if llm_model else None
     try:
@@ -1554,8 +1595,8 @@ async def extract_pdf(
         description="AI backend: Gemini API",
     ),
     llm_model: Optional[GeminiModelQuery] = Query(
-        GeminiModelQuery.gemini_3_pro_preview,
-        description="Gemini model id",
+        None,
+        description="Gemini model id (defaults to server GEMINI_MODEL)",
     ),
     post_to_dataverse: bool = Query(
         True,
@@ -1604,8 +1645,8 @@ async def extract_excel(
         description="AI backend: Gemini API",
     ),
     llm_model: Optional[GeminiModelQuery] = Form(
-        GeminiModelQuery.gemini_3_pro_preview,
-        description="Gemini model id when llm_provider=gemini",
+        None,
+        description="Gemini model id when llm_provider=gemini (defaults to server GEMINI_MODEL)",
     ),
     post_to_dataverse: bool = Form(
         True,
@@ -1652,8 +1693,11 @@ async def extract_as_master(
         request,
         file,
         bl_type=BlTypeQuery.master,
+        llm_provider=LlmProviderQuery.gemini,
+        llm_model=None,
         post_to_dataverse=post_to_dataverse,
         download=download,
+        apply_custom_rules=True,
     )
 
 
@@ -1677,6 +1721,9 @@ async def extract_as_house(
         request,
         file,
         bl_type=BlTypeQuery.house,
+        llm_provider=LlmProviderQuery.gemini,
+        llm_model=None,
         post_to_dataverse=post_to_dataverse,
         download=download,
+        apply_custom_rules=True,
     )

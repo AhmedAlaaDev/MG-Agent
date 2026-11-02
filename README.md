@@ -46,7 +46,16 @@ Open:
 - Operation review UI: http://localhost:8000/operation
 - Batch PDF test page: http://localhost:8000/test/pdf
 
-The ASGI target remains `main:app` (thin wrapper around `app.main:app`) so Docker, Vercel, Railway, and existing scripts keep working.
+The ASGI target remains `main:app` (thin wrapper around `app.main:app`) for Docker and existing scripts.
+
+## Azure production deployment
+
+The Azure Pipeline validates `main` and deploys the FastAPI container on the
+`contabo-prod-01` self-hosted agent. The service has its own Compose project and
+listens on `127.0.0.1:8000` on the server; it does not share the Operation API
+container or port. Configure the server-owned environment file and reverse
+proxy route before switching the frontend to this service. See
+[`docs/configuration.md`](docs/configuration.md#azure-production-deployment).
 
 ## Run with Docker
 

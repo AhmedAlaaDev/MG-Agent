@@ -1,0 +1,390 @@
+"""Spec scenarios 1-6 and 11 for the reviewed financial-document flow."""
+import asyncio
+from pathlib import Path
+
+import pytest
+from app.infrastructure.pdf import ocr_extractor
+
+from app.application.financial_documents import (
+    extract_financial_documents,
+    resolve_payable,
+    to_invoice_payload,
+)
+from app.application.invoice_dataverse_mapper import build_single_invoice_lookup_plan
+from app.application.operation_reference_match import (
+    match_method,
+    match_operations,
+    references_match,
+)
+
+FIXTURES = Path(__file__).parent / "test_fixtures"
+COSCO_TEXT = (FIXTURES / "cosco_6508637890_layout.txt").read_text(encoding="utf-8")
+COSCO_PDF = FIXTURES / "cosco_6508637890.pdf"
+SACO_SCAN_PDF = FIXTURES / "saco_three_invoices_2026.pdf"
+
+
+def _by_reference(documents):
+    return {doc["document_reference"]: doc for doc in documents}
+
+
+def test_financial_service_mapping_uses_unique_catalog_labels_and_keeps_unknowns_unresolved():
+    descriptions = [
+        "STORAGE", "Ocean Freight", "non stackable charges",
+        "Discharge fees (مصاريف تفريغ)",
+        "Administrative expenses (مصاريف إدارية)",
+        "Electronic bill of lading insertion fees (م ادراج بوالص الكترونى)",
+    ]
+    labels = ["Storage Service", "Sea Freight", "Non Stackable Charges", "Discharge Fees", "Admin Fees", "Manifest fees"]
+    references = {
+        "currencies": [{"transactioncurrencyid": "egp", "isocurrencycode": "EGP"}],
+        "shipping_lines": [{"mesco_shippinglineid": "vendor", "mesco_name": "Saco Shipping Egypt"}],
+        "services": [{"xollsp_servicedefinitionid": str(index), "xollsp_name": label} for index, label in enumerate(labels)],
+        "container_numbers": [],
+    }
+    plan = build_single_invoice_lookup_plan(
+        {"currency": "EGP", "vendor_name": "Saco Shipping Egypt", "line_items": [{"service_description": name} for name in descriptions]},
+        references,
+    )
+    services = plan["lookups"]["services"]
+    assert [services[name]["id"] for name in descriptions] == ["0", "1", "2", "3", "4", None]
+    assert services[descriptions[-1]]["status"] == "unresolved"
+
+
+# Test 1 - mixed charge currencies
+def test_mixed_charge_currencies_use_amount_due_currency():
+    doc = _by_reference(extract_financial_documents(COSCO_TEXT))["F202656319"]
+    assert doc["payable_currency"] == "USD"
+    assert doc["payable_amount"] == "37.43"
+    assert doc["currency_source"] == "AMOUNT DUE"
+    charges = [(c["description"], c["original_amount"], c["original_currency"], c["payable_currency_amount"]) for c in doc["charges"]]
+    assert charges == [
+        ("DEST. DOC FEE", "20.00", "USD", "20.00"),
+        ("Port Security Charge", "10.00", "EUR", "11.62"),
+        ("Carrier Security Charge", "5.00", "EUR", "5.81"),
+    ]
+    assert doc["charges"][1]["exchange_rate"] == "1.16160"
+    assert not [w for w in doc["warnings"] if "differ" in w]
+
+
+def test_line_currency_never_wins_over_printed_payable_currency():
+    lines = ["Port Security Charge 1 10.0000 EUR 10.00 1.16160 0% 11.62", "AMOUNT DUE USD 11.62"]
+    charges = [{"original_currency": "EUR"}]
+    assert resolve_payable(lines, charges)["payable_currency"] == "USD"
+
+
+# Test 2 - EGP invoice
+def test_egp_invoice_amount_due():
+    payable = resolve_payable(["Subtotal: 800.00 EGP", "VAT: 112.00 EGP", "Amount Due: EGP 912.00"], [])
+    assert payable["payable_currency"] == "EGP"
+    assert str(payable["payable_amount"]) == "912.00"
+    doc = _by_reference(extract_financial_documents(COSCO_TEXT))["L202689000"]
+    assert (doc["payable_currency"], doc["payable_amount"], doc["subtotal"], doc["tax_amount"]) == ("EGP", "912.00", "800.00", "112.00")
+
+
+def test_summary_currency_and_unresolved_currency():
+    assert resolve_payable(["TOTAL IN USD", "GRAND TOTAL 50.00"], [])["payable_currency"] == "USD"
+    unresolved = resolve_payable(["GRAND TOTAL 50.00"], [{"original_currency": "EUR"}, {"original_currency": "USD"}])
+    assert unresolved["payable_currency"] is None
+
+
+def test_printed_total_kept_and_mismatch_warned():
+    text = "Invoice No. X1234567\nInvoice\nFee 1 10.0000 USD 10.00 1.00000 0% 10.00\nAMOUNT DUE USD 12.00\n"
+    doc = extract_financial_documents(text)[0]
+    assert doc["payable_amount"] == "12.00"
+    assert any("differ" in w for w in doc["warnings"])
+
+
+# Test 3 - multiple invoices in one PDF
+EXPECTED = {
+    "F202656319": ("claim", "Liner Claim", "USD", "37.43"),
+    "L202689000": ("vendor_invoice", "Invoice", "EGP", "912.00"),
+    "L202689028": ("vendor_invoice", "Invoice", "USD", "375.00"),
+    "L202689050": ("vendor_invoice", "Invoice", "USD", "120.00"),
+}
+
+
+def _assert_cosco(documents):
+    assert [d["document_reference"] for d in documents] == list(EXPECTED)
+    for doc in documents:
+        kind, label, currency, amount = EXPECTED[doc["document_reference"]]
+        assert (doc["document_type"], doc["document_type_label"], doc["payable_currency"], doc["payable_amount"]) == (kind, label, currency, amount)
+        assert doc["bill_of_lading"] == "6508637890"
+        assert doc["container_number"] == "UETU5417513"
+        assert doc["requires_review"] is True
+    assert [d["source_pages"] for d in documents] == [[1], [2], [3], [4]]
+    assert any("Liner Claim" in w for w in documents[0]["warnings"])
+    assert not [w for d in documents for w in d["warnings"] if "differ" in w]
+
+
+def test_cosco_layout_text_splits_into_four_documents():
+    _assert_cosco(extract_financial_documents(COSCO_TEXT))
+
+
+@pytest.mark.skipif(not COSCO_PDF.exists(), reason="COSCO PDF fixture missing")
+def test_cosco_pdf_through_existing_text_extractor():
+    from app.infrastructure.pdf.pdf_extractor import extract_native_pdf_text
+
+    _assert_cosco(extract_financial_documents(extract_native_pdf_text(COSCO_PDF.read_bytes()).text))
+
+
+def test_multi_page_invoice_is_not_split():
+    text = (
+        "--- PAGE 1 ---\nInvoice No. INV100200\nInvoice\nA 1 5.0000 USD 5.00 1.00000 0% 5.00\n"
+        "--- PAGE 2 ---\nPAGE NO. 2\nB 1 5.0000 USD 5.00 1.00000 0% 5.00\nAMOUNT DUE USD 10.00\n"
+    )
+    docs = extract_financial_documents(text)
+    assert len(docs) == 1 and docs[0]["source_pages"] == [1, 2] and docs[0]["payable_amount"] == "10.00"
+
+
+@pytest.mark.skipif(
+    not Path(ocr_extractor.pytesseract.pytesseract.tesseract_cmd).is_file(),
+    reason="Tesseract is not available",
+)
+def test_saco_scanned_pdf_regression_keeps_three_invoice_boundaries_and_source_pages():
+    from app.infrastructure.pdf.pdf_extractor import extract_pdf_text_professionally
+
+    extracted = extract_pdf_text_professionally(SACO_SCAN_PDF.read_bytes())
+    documents = extract_financial_documents(extracted["text"])
+    assert [document["document_reference"] for document in documents] == [
+        "INV-2026-24983", "INV-2026-24022", "INV-2026-24020",
+    ]
+    assert [document["source_pages"] for document in documents] == [[1], [2], [3]]
+    assert [document["vendor_vat_number"] for document in documents] == [
+        "297923900", "297923900", "297923900",
+    ]
+    assert [(document["bill_of_lading"], document["container_number"]) for document in documents] == [
+        ("GCHAM26070744", "TEMU5391541"),
+        ("GCHAM26070744", "TEMU5391541"),
+        ("GCHAM26070744", "TEMU5391541"),
+    ]
+
+
+def test_invoice_payload_posts_cost_lines_in_payable_currency():
+    doc = _by_reference(extract_financial_documents(COSCO_TEXT))["F202656319"]
+    payload = to_invoice_payload(doc)
+    assert payload["currency"] == "USD" and payload["vendor_invoice_number"] == "F202656319"
+    assert [(i["unit_price"], i["currency"], i["original_currency"]) for i in payload["line_items"]] == [
+        (20.0, "USD", "USD"), (11.62, "USD", "EUR"), (5.81, "USD", "EUR")
+    ]
+
+
+# Test 4 / 5 - matching
+@pytest.mark.parametrize("stored", ["COSCO 6508637890", "cosco - 6508637890", "COSCO:6508637890", "COSCO / 6508637890", " 6508637890 "])
+def test_carrier_prefixed_reference_matches(stored):
+    assert match_method("6508637890", stored) in ("exact", "normalized-exact", "normalized-reference-token")
+
+
+@pytest.mark.parametrize("stored", ["COSCO 65086378901", "BL 65086378901", "8637890", "COSCO 508637890"])
+def test_no_partial_or_trailing_digit_match(stored):
+    assert match_method("6508637890", stored) is None
+    assert match_method("8637890", "COSCO 6508637890") is None
+
+
+def test_multi_token_reference_contains_token():
+    assert match_method("COSU 6508637890", "COSCO COSU-6508637890 BL") == "contains-token"
+
+
+def test_is_bl_matched_flag_no_longer_false_positive():
+    assert references_match("6508637890", "COSCO 6508637890")
+    assert not references_match("6508637890", "COSCO 65086378901")
+
+
+def test_single_candidate_is_selected_with_method():
+    rows = [
+        {"mesco_operationid": "op-1", "mesco_code": "IMP-1", "mesco_masterblno": "COSCO 6508637890", "mesco_bltype": 886150001},
+        {"mesco_operationid": "op-2", "mesco_code": "IMP-2", "mesco_masterblno": "COSCO 65086378901", "mesco_bltype": 886150001},
+    ]
+    result = match_operations(rows, "6508637890")
+    assert result["status"] == "matched" and result["selected_operation_id"] == "op-1"
+    assert result["candidates"][0]["match_method"] == "normalized-reference-token"
+    assert result["candidates"][0]["matched_value"] == "COSCO 6508637890"
+
+
+# Test 6 - ambiguous master/house
+def test_master_and_house_sharing_reference_require_selection():
+    rows = [
+        {"mesco_operationid": "m-1", "mesco_code": "M-1", "mesco_masterblno": "6508637890", "mesco_bltype": 886150001},
+        {"mesco_operationid": "h-1", "mesco_code": "COSCO 6508637890", "mesco_masterblno": "HBL-1", "mesco_bltype": 886150002, "_mesco_operation_value": "m-1"},
+    ]
+    result = match_operations(rows, "6508637890")
+    assert result["status"] == "ambiguous" and result["selected_operation_id"] is None
+    assert {c["bl_type"] for c in result["candidates"]} == {"master", "house"}
+
+
+class _FakeClient:
+    def __init__(self, rows):
+        self.rows, self.urls = rows, []
+
+    def get(self, url):
+        self.urls.append(url)
+        rows = self.rows
+
+        class _Resp:
+            status_code = 200
+
+            def json(self):
+                return {"value": rows}
+        return _Resp()
+
+
+def test_find_candidates_escapes_and_filters_contains_results():
+    from app.application.operation_reference_match import find_operation_candidates
+
+    client = _FakeClient([{"mesco_operationid": "op-9", "mesco_code": "X", "mesco_masterblno": "COSCO 65086378901"}])
+    result = find_operation_candidates(client, "6508637890")
+    assert "contains(mesco_masterblno,'6508637890')" in client.urls[0]
+    assert result["status"] == "not_found"
+
+
+# Test 10 / 11 - idempotent posting and unchanged non-posting behaviour
+def test_idempotency_key_returns_first_posting(monkeypatch):
+    from app.api.routers import invoices
+    from app.api.schemas import InvoiceExtractResponse
+
+    calls = []
+
+    async def fake_once(**kwargs):
+        calls.append(kwargs)
+        await asyncio.sleep(0.01)
+        return InvoiceExtractResponse(success=True, data={"n": len(calls)})
+
+    monkeypatch.setattr(invoices, "_extract_invoice_once", fake_once)
+    invoices._IDEMPOTENT_RESULTS.clear()
+
+    async def run():
+        common = dict(file=None, operation_id="op", current_bl=None, post_to_dataverse=True, reviewed_json="{}",
+                      llm_provider=None, llm_model=None)
+        return await asyncio.gather(
+            invoices.extract_invoice(**common, idempotency_key="k1"),
+            invoices.extract_invoice(**common, idempotency_key="k1"),
+            invoices.extract_invoice(**common, idempotency_key="k2"),
+        )
+
+    first, second, other = asyncio.run(run())
+    assert len(calls) == 2
+    assert first is second and other is not first
+
+
+def test_without_key_each_call_runs(monkeypatch):
+    from app.api.routers import invoices
+    from app.api.schemas import InvoiceExtractResponse
+
+    calls = []
+
+    async def fake_once(**kwargs):
+        calls.append(kwargs)
+        return InvoiceExtractResponse(success=True)
+
+    monkeypatch.setattr(invoices, "_extract_invoice_once", fake_once)
+    common = dict(file=None, operation_id=None, current_bl=None, post_to_dataverse=False, reviewed_json=None,
+                  llm_provider=None, llm_model=None, idempotency_key="k1")
+    asyncio.run(invoices.extract_invoice(**common))
+    asyncio.run(invoices.extract_invoice(**common))
+    assert len(calls) == 2
+
+
+def test_carrier_prefix_glued_to_bl_matches_both_ways():
+    from app.application.operation_reference_match import match_method, match_operations, references_match
+    assert match_method("6508637890", "COSU6508637890") == "carrier-prefix-token"
+    assert match_method("6508637890", "MEDU6508637890 / HBL1") == "carrier-prefix-token"
+    assert match_method("COSU6508637890", "6508637890") == "carrier-prefix-token"
+    assert references_match("COSU6508637890", "6508637890")
+    rows = [{"mesco_operationid": "49d8", "mesco_code": "O-13063", "mesco_masterblno": "COSU6508637890", "mesco_bltype": 886150001}]
+    result = match_operations(rows, "6508637890")
+    assert result["status"] == "matched" and result["selected_operation_id"] == "49d8"
+    assert result["candidates"][0]["match_method"] == "carrier-prefix-token"
+
+
+def test_carrier_prefix_never_accepts_extra_or_partial_digits():
+    from app.application.operation_reference_match import match_method
+    assert match_method("6508637890", "COSU65086378901") is None
+    assert match_method("6508637890", "COSU86508637890") is None
+    assert match_method("6508637890", "COSU508637890") is None
+    assert match_method("6508637890", "COSU6508637890X") is None
+    assert match_method("6508637890", "1COSU6508637890") is None
+    assert match_method("COSU65086378901", "6508637890") is None
+    assert match_method("508637890", "COSU6508637890") is None
+
+
+def test_search_term_uses_bare_number_for_prefixed_reference():
+    from app.application.operation_reference_match import _search_term
+    assert _search_term("COSU6508637890") == "6508637890"
+    assert _search_term("6508637890") == "6508637890"
+
+
+class _FakeResponse:
+    def __init__(self, payload, status_code=200):
+        self._payload, self.status_code = payload, status_code
+
+    def json(self):
+        return self._payload
+
+
+class _FakeOperationClient:
+    """Read-only fake: answers the contains search and single-operation reads."""
+
+    def __init__(self, rows):
+        self.rows, self.urls = rows, []
+
+    def get(self, url):
+        self.urls.append(url)
+        if url.startswith("mesco_operations("):
+            op_id = url.split("(", 1)[1].split(")", 1)[0]
+            return _FakeResponse(next(r for r in self.rows if r["mesco_operationid"] == op_id))
+        return _FakeResponse({"value": self.rows})
+
+    def post(self, *a, **k):
+        raise AssertionError("no writes")
+
+    patch = delete = post
+
+
+def _op(op_id, code, bl, bl_type):
+    return {"mesco_operationid": op_id, "mesco_code": code, "mesco_masterblno": bl, "mesco_bltype": bl_type}
+
+
+def test_container_reference_selects_the_matching_master_among_duplicate_bls():
+    from app.application.operation_reference_match import find_operation_candidates
+
+    class _Client:
+        def get(self, url):
+            if url.startswith("mesco_containers?"):
+                return _FakeResponse({"value": [{"_mesco_masteroperation_value": "master-2"}]})
+            return _FakeResponse({"value": [
+                _op("master-1", "M-1", "GCHAM26070744", 886150001),
+                _op("master-2", "M-2", "GCHAM26070744", 886150001),
+            ]})
+
+    match = find_operation_candidates(_Client(), "GCHAM26070744", container_number="TEMU5391541")
+    assert match["selected_operation_id"] == "master-2"
+    assert match["container_match_status"] == "matched"
+    assert [candidate["container_match"] for candidate in match["candidates"]] == [False, True]
+
+
+def test_multi_flow_master_fallback_matches_carrier_prefixed_master():
+    from app.api.routers.invoices import _resolve_invoice_operation
+    client = _FakeOperationClient([_op("49d8", "O-13063", "COSU6508637890", 886150001)])
+    result = _resolve_invoice_operation(client, "6508637890", "master")
+    assert result["row"]["mesco_code"] == "O-13063"
+    assert result["match_method"] == "carrier-prefix-token"
+    assert "contains(mesco_masterblno,'6508637890')" in client.urls[0]
+
+
+def test_multi_flow_house_lookup_ignores_masters_and_never_auto_picks():
+    from app.api.routers.invoices import _resolve_invoice_operation
+    only_master = _FakeOperationClient([_op("m", "O-1", "COSU6508637890", 886150001)])
+    assert _resolve_invoice_operation(only_master, "6508637890", "house")["row"] is None
+    two = _FakeOperationClient([_op("h1", "O-2", "HB123456", 886150002), _op("h2", "O-3", "MEDU HB123456", 886150002)])
+    result = _resolve_invoice_operation(two, "HB123456", "house")
+    assert result["row"] is None
+    assert len(result["candidates"]) == 2
+    assert "matches 2 operations" in result["error"]
+
+
+def test_multi_flow_rejects_extra_digits_and_escapes_quotes():
+    from app.api.routers.invoices import _resolve_invoice_operation
+    client = _FakeOperationClient([_op("x", "O-9", "COSU65086378901", 886150002)])
+    assert _resolve_invoice_operation(client, "6508637890", "house")["row"] is None
+    quoted = _FakeOperationClient([])
+    _resolve_invoice_operation(quoted, "AB'123456", "house")
+    assert "''" in quoted.urls[0] or "AB'123456" not in quoted.urls[0]

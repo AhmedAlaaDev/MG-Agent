@@ -86,8 +86,34 @@ def _ocr_data_confidence(image: Image.Image, psm: int) -> Tuple[int, float]:
     return word_count, avg
 
 
+def _orientation_score(image: Image.Image) -> Tuple[float, str]:
+    text = _ocr_text(image, psm=6)
+    words, confidence = _ocr_data_confidence(image, psm=6)
+    normalized = text.upper()
+    anchors = sum(
+        bool(re.search(pattern, normalized))
+        for pattern in (
+            r"\bINVOICE\b",
+            r"\b(?:INV|INVOICE)[-/ ]*\d{4}[-/]\d+",
+            r"\b(?:EGP|EUR|USD)\b",
+            r"\b(?:TOTAL|VAT|TAX)\b",
+            r"\b[A-Z]{4}\d{7}\b",
+        )
+    )
+    return confidence + min(words, 100) * 0.05 + anchors * 8, text
+
+
+def _best_ocr_orientation(image: Image.Image) -> Tuple[Image.Image, str]:
+    rotated = image.rotate(180, expand=True)
+    upright_score, upright_text = _orientation_score(image)
+    rotated_score, rotated_text = _orientation_score(rotated)
+    return (rotated, rotated_text) if rotated_score > upright_score else (image, upright_text)
+
+
 def ocr_page(image: Image.Image, page_no: int) -> OcrPageResult:
     processed = preprocess_for_ocr(image)
+
+    processed, orientation_text = _best_ocr_orientation(processed)
 
     width, height = processed.size
     header = processed.crop((0, 0, width, int(height * 0.28)))
@@ -96,7 +122,8 @@ def ocr_page(image: Image.Image, page_no: int) -> OcrPageResult:
     header_text = _ocr_text(header, psm=6)
     body_text = _ocr_text(body, psm=4)
     full_text_4 = _ocr_text(processed, psm=4)
-    full_text_6 = _ocr_text(processed, psm=6)
+    full_text_6 = orientation_text
+    full_text_11 = _ocr_text(processed, psm=11)
     wc4, conf4 = _ocr_data_confidence(processed, psm=4)
     wc6, conf6 = _ocr_data_confidence(processed, psm=6)
 
@@ -112,6 +139,8 @@ def ocr_page(image: Image.Image, page_no: int) -> OcrPageResult:
             body_text,
             "[OCR FULL PAGE BEST]",
             best_full_text,
+            "[OCR FULL PAGE SPARSE]",
+            full_text_11,
         ]
     )
 

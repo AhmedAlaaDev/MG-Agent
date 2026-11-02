@@ -59,6 +59,29 @@ Allowed model ids are listed in `app.core.config.GEMINI_MODELS` and exposed at `
 
 Per-request override for rules: form/query `apply_custom_rules`.
 
+## Azure production deployment
+
+The Azure Pipeline runs tests and deploys commits from `main` on the
+`contabo-prod-01` self-hosted agent. It builds the Docker image from the
+checked-out commit and runs it in the `mgopbl-extractor-prod` Compose project.
+The container port is `8080`; Docker publishes it only on server loopback at
+`127.0.0.1:8000`. Extraction audit files use the named volume
+`mgopbl-extractor-audit-prod`.
+
+Before the first deployment, create the server-owned file
+`/home/deploy/apps/mgopbl-extractor/.env.production` with the required Gemini
+and Dataverse settings from `.env.example`. Keep this file private and outside
+the repository. The deployment stops if the file or required settings are
+missing, and checks `/health` for Gemini and Dataverse configuration before it
+reports success. If a new image does not become healthy, the deployment script
+attempts to restore the prior image.
+
+The service is not publicly reachable through the domain until the server's
+reverse proxy routes `/bl-extractor/` to `http://127.0.0.1:8000/`. Update the
+frontend API URL to `https://crmtools.corporate-mg.com/bl-extractor` only after
+that route is installed and the health check passes. The proxy must allow the
+PDF upload size and request duration used by invoice extraction.
+
 ## Docker apt mirrors
 
 Build args `APT_MIRROR` and `APT_SECURITY_MIRROR` default to `ftp.debian.org` / `security.debian.org`. Override in `.env` if `apt-get update` returns 403, or use `docker-compose.ubuntu.yml`.
