@@ -76,7 +76,11 @@ from app.infrastructure.pdf.parsers.pdf_consolidated_lcl import (
 )
 from app.infrastructure.pdf.parsers.pdf_debit_note import is_freight_debit_note, parse_freight_debit_note
 from app.infrastructure.pdf.parsers.pdf_house_bl import is_standard_house_bl, parse_standard_house_bl
-from app.infrastructure.pdf.parsers.pdf_standard_master_bl import is_standard_master_bl, parse_standard_master_bl
+from app.infrastructure.pdf.parsers.pdf_standard_master_bl import (
+    is_standard_master_bl,
+    parse_standard_master_bl,
+    standard_master_bl_gaps,
+)
 from app.infrastructure.pdf.parsers.pdf_sea_waybill import (
     build_house_records_for_consolidation_sea_waybill,
     is_consolidation_sea_waybill,
@@ -1163,7 +1167,12 @@ async def _extract_file_inner_impl(
 
         if is_standard_master_bl(raw_text):
             master_record = parse_standard_master_bl(raw_text)
-            if master_record:
+            # Trust the direct parse only when its core fields are present; otherwise
+            # fall through to the LLM path, which uses the parse as gated evidence.
+            gaps = standard_master_bl_gaps(master_record or {})
+            if gaps:
+                extraction_quality["standard_master_bl_gaps"] = gaps
+            if master_record and not gaps:
                 resolved_bl = normalize_bl_type(
                     getattr(bl_type, "value", bl_type),
                 )
