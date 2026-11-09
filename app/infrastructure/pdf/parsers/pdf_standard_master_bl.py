@@ -632,12 +632,21 @@ def _extract_shipping_line(text: str) -> Optional[str]:
     return None
 
 
+_HS_TOKEN = r"\d[\d.]{4,16}\d"
+_HS_LIST_RE = re.compile(
+    rf"H\.?\s*S\.?\s*CODE\s*:?\s*({_HS_TOKEN}(?:\s*/\s*{_HS_TOKEN})*)",
+    re.I,
+)
+
+
 def _extract_hs_codes(text: str) -> Optional[str]:
+    """HS codes after an "HS CODE" label, dotted (4821.10.10.0000) or plain, single or "/"-separated."""
     codes: List[str] = []
-    for m in re.finditer(r"H\.?\s*S\.?\s*CODE\s*:?\s*([0-9]{6,12})", text or "", re.I):
-        code = m.group(1)
-        if code not in codes:
-            codes.append(code)
+    for m in _HS_LIST_RE.finditer(text or ""):
+        for token in re.split(r"\s*/\s*", m.group(1)):
+            code = token.replace(".", "")
+            if 6 <= len(code) <= 12 and code not in codes:
+                codes.append(code)
     return ", ".join(codes) if codes else None
 
 
