@@ -74,7 +74,15 @@ JSON body: `{ "crm_json": { ... } }` — a Dynamics `mesco_operation` payload (o
 
 ### `POST /test/pdf/batch`
 
-Multiple PDFs. Extract + validate only (no Dataverse). Used by `GET /test/pdf`.
+Multiple PDFs. Extract + validate only (no Dataverse). Used by `GET /test/pdf`. Each result includes `records`, the flat extracted B/L fields (internal `_` keys removed), and `crm_masters` when `include_crm_json` is set.
+
+### `POST /test/pdf/rebuild-crm`
+
+JSON body `{ "records": [ ... ] }` with the reviewed records from `/test/pdf/batch`. Returns `{ "crm_masters": [ ... ] }`, the CRM master JSON rebuilt from the edited fields. Nothing is sent to Dataverse. The `/test/pdf` page calls this after a reviewer edits fields.
+
+### `POST /test/pdf/post-dynamics`
+
+JSON body `{ "crm_masters": [ ... ] }` with CRM master JSON, plus optional `bl_type` (default master). Each master gets the same preparation as `POST /upload/dataverse/json` (B/L type, custom rules) and is uploaded with `upload_crm_json`, which reuses existing operations. Returns `{ "success": bool, "results": [{ "index", "success", "result" | "error" }] }`. Each master is posted independently, so one failure does not stop the others. This writes to Dynamics 365. The review page sends it only after the reviewer confirms, and only when the CRM JSON matches the edited fields.
 
 ## Dataverse upload and read-back
 

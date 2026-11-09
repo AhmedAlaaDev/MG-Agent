@@ -15,7 +15,11 @@ from app.infrastructure.pdf.parsers.pdf_attached_list import build_house_records
 from app.infrastructure.pdf.parsers.pdf_lcl_export_manifest import is_export_lcl_manifest, parse_export_lcl_manifest
 from app.infrastructure.pdf.parsers.pdf_tur_cargo_manifest import is_tur_cargo_manifest, parse_tur_cargo_manifest
 from app.infrastructure.pdf.parsers.pdf_consolidated_lcl import is_consolidated_lcl_multi_hbl, parse_consolidated_lcl_multi_hbl
-from app.infrastructure.pdf.parsers.pdf_standard_master_bl import is_standard_master_bl, parse_standard_master_bl
+from app.infrastructure.pdf.parsers.pdf_standard_master_bl import (
+    is_standard_master_bl,
+    parse_standard_master_bl,
+    standard_master_bl_gaps,
+)
 from app.infrastructure.spreadsheet.spreadsheet_extractor import extract_document_text_professionally
 from app.domain.rules.validator import validate_and_correct
 
@@ -32,6 +36,7 @@ class PdfBatchItemResult:
     extraction_quality: Dict[str, Any] = field(default_factory=dict)
     validation: Optional[Dict[str, Any]] = None
     records_summary: List[Dict[str, Any]] = field(default_factory=list)
+    records: List[Dict[str, Any]] = field(default_factory=list)
     crm_masters: Optional[List[Dict[str, Any]]] = None
     raw_text_preview: Optional[str] = None
 
@@ -47,12 +52,18 @@ class PdfBatchItemResult:
             "extraction_quality": self.extraction_quality,
             "validation": self.validation,
             "records_summary": self.records_summary,
+            "records": self.records,
         }
         if include_crm and self.crm_masters is not None:
             out["crm_masters"] = self.crm_masters
         if include_raw and self.raw_text_preview:
             out["raw_text_preview"] = self.raw_text_preview
         return out
+
+
+def _editable_record(rec: Dict[str, Any]) -> Dict[str, Any]:
+    """Extracted fields for the review page; internal keys (leading underscore) stay server-side."""
+    return {k: v for k, v in rec.items() if not str(k).startswith("_")}
 
 
 def _record_summary(rec: Dict[str, Any], crm: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -175,7 +186,10 @@ def process_pdf_bytes(
 
         if not validated_records and is_standard_master_bl(raw_text):
             master_record = parse_standard_master_bl(raw_text)
-            if master_record:
+            gaps = standard_master_bl_gaps(master_record or {})
+            if gaps:
+                extraction_quality["standard_master_bl_gaps"] = gaps
+            if master_record and not gaps:
                 validated = validate_and_correct(
                     master_record,
                     raw_text,
@@ -267,6 +281,7 @@ def process_pdf_bytes(
             extraction_quality=extraction_quality,
             validation=report.to_dict(),
             records_summary=summaries,
+            records=[_editable_record(rec) for rec in validated_records],
             crm_masters=crm_masters,
             raw_text_preview=raw_text[:3000] if include_raw_text_preview else None,
         )
