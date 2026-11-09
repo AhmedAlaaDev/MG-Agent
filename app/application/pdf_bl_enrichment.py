@@ -857,7 +857,16 @@ def _is_plausible_consignee_name(name: str) -> bool:
         return False
     if upper.startswith("TEL ") or upper.startswith("TEL:"):
         return False
+    if _PARTY_CLAUSE_NOISE_RE.search(upper) or re.search(r"\b(?:STREET|BULIDING|BUILDING|FLOOR)\b|\bNR\s*\d", upper):
+        return False
     return True
+
+
+_PARTY_CLAUSE_NOISE_RE = re.compile(
+    r"\b(?:DEMURRAGE|DETENTION|TARIFF|FREE\s+TIME|RECEIVERS?|CONTAINERS?\s+(?:ARE|IS|AFTER)|"
+    r"CARRIERS?\s+(?:APPLICABLE|TERMINAL|OPTION)|BOOKING\s+RESERVATION|SHALL\s+BE)\b",
+    re.I,
+)
 
 
 _BOGUS_PARTY_ADDRESS_RE = re.compile(
@@ -887,6 +896,8 @@ def _is_plausible_party_address(addr: Optional[str]) -> bool:
         return False
     upper = text.upper()
     if upper in {"PACKAGES", "PACKAGE(S)", "OF PACKAGES", "PACKAGE", "COUPLING"}:
+        return False
+    if _PARTY_CLAUSE_NOISE_RE.search(upper):
         return False
     if re.fullmatch(r"[A-Z\s()./\-]{3,40}", upper) and not _ADDRESS_SIGNAL_RE.search(text):
         return False
@@ -1655,7 +1666,7 @@ def enrich_bl_from_pdf_text(data: Dict[str, Any], raw_text: str) -> Dict[str, An
 
     page1 = _page1_text(raw_text)
     consignee_block = extract_consignee_block(raw_text)
-    if consignee_block.get("name"):
+    if consignee_block.get("name") and _is_plausible_consignee_name(consignee_block["name"]):
         data["mesco_consigneenamecontactno"] = consignee_block["name"]
     if consignee_block.get("address"):
         data["mesco_consigneeaddress"] = sanitize_party_address(consignee_block["address"])

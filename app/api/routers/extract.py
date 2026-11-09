@@ -1527,6 +1527,46 @@ async def test_pdf_batch(
     )
 
 
+@router.post(
+    "/test/pdf/rebuild-crm",
+    summary="Rebuild CRM JSON from reviewed B/L records (no Dataverse)",
+    include_in_schema=False,
+)
+async def test_pdf_rebuild_crm(payload: Dict[str, Any] = Body(...)):
+    records = [rec for rec in (payload.get("records") or []) if isinstance(rec, dict) and rec]
+    if not records:
+        raise HTTPException(status_code=400, detail="No records supplied.")
+    return {"crm_masters": [records_to_master_json([rec]) for rec in records]}
+
+
+@router.post(
+    "/test/pdf/post-dynamics",
+    summary="Post reviewed CRM master JSON to Dynamics 365 (explicit action from the review page)",
+    include_in_schema=False,
+)
+async def test_pdf_post_dynamics(
+    payload: Dict[str, Any] = Body(...),
+    bl_type: BlTypeQuery = Query(BlTypeQuery.master),
+):
+    from app.domain.rules.custom_business_rules import prepare_crm_payload_for_upload, use_custom_rules
+
+    masters = [m for m in (payload.get("crm_masters") or []) if isinstance(m, dict) and m]
+    if not masters:
+        raise HTTPException(status_code=400, detail="No CRM JSON supplied.")
+
+    results: List[Dict[str, Any]] = []
+    with use_custom_rules(True):
+        for index, master in enumerate(masters):
+            try:
+                apply_bl_type_to_crm_payload(master, bl_type.value)
+                prepare_crm_payload_for_upload(master)
+                results.append({"index": index, "success": True, "result": upload_crm_json(master)})
+            except Exception as exc:
+                logger.exception("Dynamics post failed for CRM master %s", index)
+                results.append({"index": index, "success": False, "error": str(exc)})
+    return {"success": all(item["success"] for item in results), "results": results}
+
+
 @router.post("/extract/text", response_model=ExtractResponse, tags=["Extraction"])
 async def extract_text(request: ExtractRequest):
     provider_val = request.llm_provider.value if request.llm_provider else None
