@@ -94,6 +94,9 @@
   </div>
 
   <script>
+    // The app may be served under a path prefix (e.g. /bl-extractor/test/pdf); build API URLs from this page's location.
+    const API_BASE = window.location.pathname.replace(/\/test\/pdf\/?$/, '');
+
     const form = document.getElementById('uploadForm');
     const statusEl = document.getElementById('status');
     const resultsEl = document.getElementById('results');
@@ -142,7 +145,7 @@
       statusEl.textContent = 'Processing ' + input.files.length + ' file(s)... this may take several minutes.';
 
       try {
-        const res = await fetch('/test/pdf/batch?' + params.toString(), { method: 'POST', body: fd });
+        const res = await fetch(API_BASE + '/test/pdf/batch?' + params.toString(), { method: 'POST', body: fd });
         const data = await res.json();
         if (!res.ok) {
           statusEl.textContent = 'Error: ' + (data.detail || res.statusText);
@@ -418,7 +421,7 @@
     async function rebuildCrm(state) {
       statusEl.textContent = 'Rebuilding CRM JSON from edited fields...';
       try {
-        const res = await fetch('/test/pdf/rebuild-crm', {
+        const res = await fetch(API_BASE + '/test/pdf/rebuild-crm', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ records: state.records }),
@@ -465,7 +468,7 @@
       btn.disabled = true;
       statusEl.textContent = 'Posting to Dynamics 365...';
       try {
-        const res = await fetch('/test/pdf/post-dynamics', {
+        const res = await fetch(API_BASE + '/test/pdf/post-dynamics', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ crm_masters: masters }),
