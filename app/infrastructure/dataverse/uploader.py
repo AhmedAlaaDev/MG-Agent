@@ -1622,6 +1622,7 @@ _SHIPMENT_MATCH_SELECT = ",".join(
         "_mesco_vessel_value",
         "_mesco_origin_value",
         "_mesco_destination_value",
+        "createdon",
         _OP_PARENT_MASTER_VALUE_FIELD,
     )
 )
@@ -2122,6 +2123,93 @@ def _find_master_by_shipment_evidence(
         score,
     )
     return master_id
+
+
+def _master_bl_key(value: Any) -> str:
+    return re.sub(r"[^A-Z0-9]", "", str(value or "").upper())
+
+
+def _choose_parent_master_for_master_upload(
+    candidates: Dict[str, Dict[str, Any]],
+    payload: Dict[str, Any],
+    container_candidate_ids: Set[str],
+    seal_candidate_ids: Set[str],
+) -> Optional[str]:
+    """Return the master a Master-typed B/L belongs under, or None to keep it a Master.
+
+    A forwarder house can reach the upload typed as a Master. It is reclassified
+    as a house only when an existing master
+      - has a different B/L number (a record is never its own parent),
+      - shares a container or seal AND the vessel AND the voyage, and
+      - scores at least 6, the same bar used for house linking.
+    On a tie the oldest master wins, because a master is created before its
+    houses. Anything still ambiguous returns None.
+    """
+    own_bl = _master_bl_key(payload.get("mesco_masterblno") or payload.get("mesco_houseblno"))
+    payload_dates = _payload_match_dates(payload)
+    payload_refs = _reference_tokens(payload)
+    scored: List[Tuple[int, str, str]] = []
+    for op_id, row in candidates.items():
+        if own_bl and _master_bl_key(row.get("mesco_masterblno")) == own_bl:
+            continue
+        score, reasons = _score_shipment_match(
+            row,
+            payload,
+            container_candidate_ids,
+            seal_candidate_ids,
+            payload_dates,
+            payload_refs,
+        )
+        if not (("container" in reasons or "seal" in reasons) and "vessel" in reasons and "voyage" in reasons):
+            continue
+        if score < 6:
+            continue
+        scored.append((score, str(row.get("createdon") or "9999"), op_id))
+    if not scored:
+        return None
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    best_score, best_created, best_id = scored[0]
+    tied = [item for item in scored if item[0] == best_score and item[1] == best_created]
+    if len(tied) > 1:
+        logger.warning(
+            "Master-typed B/L matches several masters equally: score=%s ids=%s",
+            best_score,
+            [item[2] for item in tied],
+        )
+        return None
+    return best_id
+
+
+def _find_parent_master_for_master_upload(
+    client: DataverseClientService,
+    payload: Dict[str, Any],
+    containers: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[str]:
+    id_field = _id_field(_ENTITY)
+    container_candidate_ids = _candidate_operation_ids_by_container(
+        client, _payload_container_numbers(payload, containers)
+    )
+    seal_candidate_ids = _candidate_operation_ids_by_seal(
+        client, _payload_seal_numbers(payload, containers)
+    )
+    candidates: Dict[str, Dict[str, Any]] = {}
+    for row in _candidate_rows_by_voyage(client, payload.get("mesco_voytruckno"), bltype=_MASTER_BL_TYPE):
+        if row.get(id_field):
+            candidates[str(row[id_field])] = row
+    for op_id in container_candidate_ids | seal_candidate_ids:
+        row = _operation_candidate_row(client, op_id, bltype=_MASTER_BL_TYPE)
+        if row and row.get(id_field):
+            candidates[str(row[id_field])] = row
+    parent_id = _choose_parent_master_for_master_upload(
+        candidates, payload, container_candidate_ids, seal_candidate_ids
+    )
+    if parent_id:
+        logger.info(
+            "Master-typed B/L %s reclassified as house of master %s (shipment evidence)",
+            payload.get("mesco_masterblno"),
+            parent_id,
+        )
+    return parent_id
 
 
 def _house_linking_checks(
@@ -3172,6 +3260,15 @@ def upload_crm_json(
     cargo_list: List[Dict] = payload.pop("mesco_Cargo_MasterOperation_mesco_Operation", []) or []
     house_cargo: List[Dict] = payload.pop("mesco_Cargo_HouseOperation_mesco_Operation", []) or []
     is_standalone_house = is_house_bl_type(payload.get("mesco_bltype")) and not houses
+    # A forwarder house can arrive typed as a Master. Reclassify it only when an
+    # existing master clearly owns it (see _choose_parent_master_for_master_upload).
+    if not houses and not is_house_bl_type(payload.get("mesco_bltype")) and deduplicate:
+        reclassified_parent_id = _find_parent_master_for_master_upload(client, payload, containers)
+        if reclassified_parent_id:
+            payload["mesco_bltype"] = _HOUSE_BL_TYPE
+            payload[_lookup_bind_key("mesco_Operation")] = f"/{_ENTITY}({reclassified_parent_id})"
+            is_standalone_house = True
+            result["reclassified_as_house_of"] = reclassified_parent_id
     if house_containers:
         if is_standalone_house:
             containers = containers + house_containers
