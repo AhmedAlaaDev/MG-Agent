@@ -86,6 +86,7 @@ from app.infrastructure.pdf.parsers.pdf_sea_waybill import (
     is_consolidation_sea_waybill,
     master_record_without_house_cargo,
     parse_consolidation_sea_waybill,
+    sea_waybill_gaps,
 )
 from app.infrastructure.audit.upload_audit import audit_store
 
@@ -972,7 +973,11 @@ async def _extract_file_inner_impl(
         
         if is_consolidation_sea_waybill(raw_text):
             sea_waybill = parse_consolidation_sea_waybill(raw_text)
-            if sea_waybill:
+            gaps = sea_waybill_gaps(sea_waybill or {})
+            if gaps:
+                # Incomplete direct parse: let the LLM path decide instead of returning it as-is.
+                extraction_quality["sea_waybill_gaps"] = gaps
+            if sea_waybill and not gaps:
                 validated = validate_and_correct(sea_waybill, raw_text)
                 extraction_quality["document_type_detected"] = "consolidation_sea_waybill_pdf"
                 extraction_quality["record_routing"] = {
