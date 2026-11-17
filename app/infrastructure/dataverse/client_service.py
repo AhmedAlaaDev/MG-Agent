@@ -18,7 +18,7 @@ from typing import Any, Optional
 
 import requests
 
-from app.infrastructure.dataverse.caller import caller_headers
+from app.infrastructure.dataverse.caller import caller_headers, owner_bind_for
 
 logger = logging.getLogger(__name__)
 
@@ -195,6 +195,10 @@ class DataverseClientService:
         caller = caller_headers()
         if caller:
             kwargs["headers"] = {**(kwargs.get("headers") or {}), **caller}
+        plain_json = kwargs.get("json")
+        owner = owner_bind_for(url) if method == "POST" and isinstance(plain_json, dict) else {}
+        if owner:
+            kwargs["json"] = {**plain_json, **owner}
 
         last_error: Optional[Exception] = None
         cfg = self._retry_config
@@ -204,6 +208,14 @@ class DataverseClientService:
                 resp = self._session.request(method, full_url, **kwargs)
                 if resp.status_code < 400:
                     return resp
+                if owner and resp.status_code == 403:
+                    # The app user may not be allowed to assign owners: create the record without it.
+                    logger.warning("Dynamics refused the page owner on %s; creating without it", url)
+                    owner = {}
+                    kwargs["json"] = plain_json
+                    resp = self._session.request(method, full_url, **kwargs)
+                    if resp.status_code < 400:
+                        return resp
                 if not self._should_retry(resp):
                     resp.raise_for_status()
             except requests.exceptions.RequestException as exc:

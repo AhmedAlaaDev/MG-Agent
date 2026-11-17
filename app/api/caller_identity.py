@@ -18,6 +18,9 @@ from app.infrastructure.dataverse.caller import (
     CallerVerificationError,
     acting_as,
     caller_mode,
+    owner_enabled,
+    page_owner,
+    valid_user_id,
     verify_caller,
 )
 
@@ -27,6 +30,13 @@ DEFAULT_RESOURCE_URL = "https://mgc.crm4.dynamics.com"
 
 def resource_url() -> str:
     return os.getenv("BASE_URL", DEFAULT_RESOURCE_URL).rstrip("/")
+
+
+def _header(scope: Scope, name: bytes) -> Optional[str]:
+    for key, value in scope.get("headers", []):
+        if key == name:
+            return value.decode("latin-1")
+    return None
 
 
 def _bearer_token(scope: Scope) -> str:
@@ -69,7 +79,16 @@ class DataverseCallerMiddleware:
             and scope.get("method") != "OPTIONS"
             and str(scope.get("path", "")).startswith(self.prefixes)
         )
-        if not covered or mode == "off":
+        if not covered:
+            await self.app(scope, receive, send)
+            return
+
+        page_user = valid_user_id(_header(scope, b"x-mg-user-id")) if owner_enabled() else None
+        with page_owner(page_user):
+            await self._check_caller(mode, scope, receive, send)
+
+    async def _check_caller(self, mode: str, scope: Scope, receive: Receive, send: Send) -> None:
+        if mode == "off":
             await self.app(scope, receive, send)
             return
 

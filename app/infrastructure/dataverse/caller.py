@@ -76,3 +76,38 @@ def caller_headers() -> Dict[str, str]:
     """Headers that make the current request's Dataverse writes run as its caller."""
     user_id = _acting_user.get()
     return {"MSCRMCallerID": user_id} if user_id else {}
+
+
+# Stopgap: the page's own user id (from its X-MG-User-Id header) becomes the Owner of
+# the records a request creates. The header is NOT verified; see OWNER_ENTITIES.
+OWNER_ENTITIES = ("mesco_operations", "mesco_containers", "xollsp_quotecostlines")
+_page_owner: ContextVar[Optional[str]] = ContextVar("dataverse_page_owner", default=None)
+
+
+def owner_enabled() -> bool:
+    return os.getenv("DATAVERSE_PAGE_OWNER", "on").strip().lower() != "off"
+
+
+def valid_user_id(value: Optional[str]) -> Optional[str]:
+    text = (value or "").strip().strip("{}")
+    return text if _GUID.match(text) else None
+
+
+@contextmanager
+def page_owner(user_id: Optional[str]) -> Iterator[None]:
+    token = _page_owner.set(user_id)
+    try:
+        yield
+    finally:
+        _page_owner.reset(token)
+
+
+def owner_bind_for(url: str) -> Dict[str, str]:
+    """The Owner bind to add to a create on `url`, or nothing when there is no page user."""
+    user_id = _page_owner.get()
+    if not user_id or not owner_enabled():
+        return {}
+    entity = url.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1].split("(", 1)[0]
+    if entity not in OWNER_ENTITIES:
+        return {}
+    return {"ownerid@odata.bind": f"/systemusers({user_id})"}
