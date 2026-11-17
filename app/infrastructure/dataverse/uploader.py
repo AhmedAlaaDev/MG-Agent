@@ -2080,7 +2080,40 @@ def _best_shipment_match(
     )
     if strong_anchor and best_score >= 6:
         return best_id, best_score, best_reasons
+    if _is_unique_container_link(best_id, best_reasons, container_candidate_ids, candidates[best_id], payload):
+        return best_id, best_score, best_reasons
     return None
+
+
+def _contradicts_house(row: Dict[str, Any], payload: Dict[str, Any]) -> bool:
+    """True when the house and the master each state a vessel or voyage and they differ."""
+    payload_vessel = _norm_match_text(payload.get("mesco_vessel"))
+    row_vessel = _norm_match_text(_row_lookup_label(row, "mesco_vessel"))
+    if payload_vessel and row_vessel and payload_vessel != row_vessel:
+        return True
+    payload_voyage = _norm_match_text(payload.get("mesco_voytruckno"))
+    row_voyage = _norm_match_text(row.get("mesco_voytruckno"))
+    return bool(payload_voyage and row_voyage and payload_voyage != row_voyage)
+
+
+def _is_unique_container_link(
+    best_id: str,
+    best_reasons: List[str],
+    container_candidate_ids: Set[str],
+    row: Dict[str, Any],
+    payload: Dict[str, Any],
+) -> bool:
+    """A house whose only evidence is its container links when that container belongs to one master.
+
+    Several masters holding any of the house's containers (a split or reused
+    container) is not unique, and a stated vessel or voyage that differs from
+    the master blocks the link. Other evidence is still scored by the caller.
+    """
+    return (
+        best_reasons == ["container"]
+        and container_candidate_ids == {best_id}
+        and not _contradicts_house(row, payload)
+    )
 
 
 def _find_master_by_shipment_evidence(
