@@ -18,6 +18,8 @@ from typing import Any, Optional
 
 import requests
 
+from app.infrastructure.dataverse.caller import caller_headers
+
 logger = logging.getLogger(__name__)
 
 _TOKEN_URL = "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"
@@ -190,6 +192,9 @@ class DataverseClientService:
     def _request(self, method: str, url: str, **kwargs: Any) -> requests.Response:
         self._ensure_auth()
         full_url = url if url.startswith("http") else f"{self.base_url.rstrip('/')}/{url.lstrip('/')}"
+        caller = caller_headers()
+        if caller:
+            kwargs["headers"] = {**(kwargs.get("headers") or {}), **caller}
 
         last_error: Optional[Exception] = None
         cfg = self._retry_config
