@@ -2213,6 +2213,28 @@ def _choose_parent_master_for_master_upload(
     return best_id
 
 
+def _find_explicit_master_for_master_upload(
+    client: DataverseClientService,
+    payload: Dict[str, Any],
+) -> Optional[str]:
+    """The master named by mesco_masterbllinkno, for a record typed as a Master.
+
+    The link number is the document's own statement of its master, so it is
+    bound through the lookup, the same as for a house typed as a house. A record
+    never becomes a house of itself.
+    """
+    link_bl = payload.get("mesco_masterbllinkno")
+    if not link_bl:
+        return None
+    own_bl = _master_bl_key(payload.get("mesco_masterblno") or payload.get("mesco_houseblno"))
+    if own_bl and _master_bl_key(link_bl) == own_bl:
+        return None
+    parent_id = _find_existing_operation(client, link_bl, is_house=False)
+    if parent_id:
+        logger.info("Master-typed B/L %s bound to master %s via its link number", payload.get("mesco_masterblno"), parent_id)
+    return parent_id
+
+
 def _find_parent_master_for_master_upload(
     client: DataverseClientService,
     payload: Dict[str, Any],
@@ -3296,7 +3318,11 @@ def upload_crm_json(
     # A forwarder house can arrive typed as a Master. Reclassify it only when an
     # existing master clearly owns it (see _choose_parent_master_for_master_upload).
     if not houses and not is_house_bl_type(payload.get("mesco_bltype")) and deduplicate:
-        reclassified_parent_id = _find_parent_master_for_master_upload(client, payload, containers)
+        # A named master (mesco_masterbllinkno) is explicit evidence and is bound by
+        # its lookup; shipment evidence is only the fallback.
+        reclassified_parent_id = _find_explicit_master_for_master_upload(client, payload)
+        if not reclassified_parent_id:
+            reclassified_parent_id = _find_parent_master_for_master_upload(client, payload, containers)
         if reclassified_parent_id:
             payload["mesco_bltype"] = _HOUSE_BL_TYPE
             payload[_lookup_bind_key("mesco_Operation")] = f"/{_ENTITY}({reclassified_parent_id})"
