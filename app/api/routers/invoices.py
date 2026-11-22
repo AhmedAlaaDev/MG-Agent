@@ -481,6 +481,24 @@ def _invoice_source_key(item: Dict[str, Any]) -> Optional[str]:
     return f"Invoice line {'; '.join(parts)}." if parts else None
 
 
+_INVOICE_LINE_TOKEN_PREFIX = "[invoice-line:"
+
+
+def _invoice_line_token(item: Dict[str, Any]) -> Optional[str]:
+    """Durable identity of a reviewed charge, written into its cost line comments.
+
+    Reviewed charges carry source_line_id from the review screen. An invalid id
+    fails the posting instead of silently falling back to name and amount matching.
+    """
+    line_id = item.get("source_line_id")
+    if line_id in (None, ""):
+        return None
+    line_id = str(line_id)
+    if not re.fullmatch(r"[^\[\]\x00-\x1f]{1,120}", line_id):
+        raise ValueError(f"Charge identity '{line_id[:40]}' is not valid.")
+    return f"{_INVOICE_LINE_TOKEN_PREFIX}{line_id}]"
+
+
 def _invoice_cost_values(item: Dict[str, Any]) -> Dict[str, Any]:
     """Return Dataverse-safe values while preserving each invoice line total.
 
@@ -524,6 +542,9 @@ def _invoice_cost_values(item: Dict[str, Any]) -> Dict[str, Any]:
     source_key = _invoice_source_key(item)
     if source_key:
         comment_parts.append(source_key)
+    line_token = _invoice_line_token(item)
+    if line_token:
+        comment_parts.append(line_token)
     if is_credit or precision_adjusted:
         currency = str(item.get("currency") or "").strip()
         suffix = f" {currency}" if currency else ""
@@ -637,6 +658,29 @@ def _invoice_cost_signature(item: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _match_reviewed_cost_line(
+    rows: List[Dict[str, Any]],
+    line_token: str,
+    sig: Dict[str, Any],
+) -> Optional[str]:
+    """A reviewed charge reuses only its own cost line, never another identical charge's.
+
+    Lines posted before identities existed can be claimed once, by exact amounts.
+    Each claimed line gets the token on update, so it cannot be claimed again.
+    """
+    for row in rows:
+        if line_token in str(row.get("xollsp_comments") or ""):
+            return row.get("xollsp_quotecostlineid")
+    for row in rows:
+        if _INVOICE_LINE_TOKEN_PREFIX in str(row.get("xollsp_comments") or ""):
+            continue
+        if round(float(row.get("xollsp_quantity") or 0), 2) == round(sig["quantity"], 2) and round(
+            float(row.get("xollsp_unitamount") or 0), 3
+        ) == round(sig["unit_price"], 3):
+            return row.get("xollsp_quotecostlineid")
+    return None
+
+
 def _find_existing_invoice_cost_line(
     client: DataverseClientService,
     operation_id: str,
@@ -661,6 +705,10 @@ def _find_existing_invoice_cost_line(
     rows = client.get(query).json().get("value", [])
     if not rows:
         return None
+
+    line_token = _invoice_line_token(item)
+    if line_token:
+        return _match_reviewed_cost_line(rows, line_token, sig)
 
     source_key = _invoice_source_key(item)
     if source_key:
@@ -1629,12 +1677,14 @@ async def _extract_invoice_once(
                                 "status_code": post_resp.status_code,
                                 "error": post_resp.text,
                             })
+                    if item.get("source_line_id"):
+                        dataverse_results[-1]["source_line_id"] = item["source_line_id"]
             except Exception as e:
                 response = getattr(e, "response", None)
                 response_text = getattr(response, "text", None)
                 dataverse_error = f"{e}: {response_text}" if response_text else str(e)
                 logger.exception("Failed to post cost lines to Dynamics")
-        
+
         # Include resolved_op_id in response metadata if needed
         if resolved_op_id and not extracted_data.get("operation_id"):
             extracted_data["resolved_operation_id"] = resolved_op_id

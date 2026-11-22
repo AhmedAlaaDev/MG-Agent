@@ -476,7 +476,8 @@
       const fromStorage = normalizeBaseUrl(localStorage.getItem("auditApiBase"));
       if (fromStorage) return fromStorage;
       if (window.location.protocol === "file:") return "";
-      return window.location.origin;
+      // Keep any path prefix the app is served under (e.g. /bl-extractor/audit -> /bl-extractor).
+      return window.location.origin + window.location.pathname.replace(/\/audit\/?$/, "");
     }
 
     function apiUrl(path) {
@@ -487,7 +488,8 @@
       if (!state.apiBase) return "";
       const base = new URL(state.apiBase);
       const scheme = base.protocol === "https:" ? "wss" : "ws";
-      return `${scheme}://${base.host}${path}`;
+      const prefix = base.pathname.replace(/\/$/, "");
+      return `${scheme}://${base.host}${prefix}${path}`;
     }
 
     function isFileModeWithoutApi() {

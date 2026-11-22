@@ -178,6 +178,20 @@ def test_through_the_real_app_an_oversized_declared_upload_is_refused_with_413(f
     assert fresh_admission.snapshot() == ZERO
 
 
+def test_a_browser_can_read_the_guard_refusal_because_cors_wraps_it(fresh_admission, small_limit):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    response = TestClient(app).post(
+        EXTRACT_PATH,
+        content=b"x" * 5000,
+        headers={"content-type": "application/octet-stream", "origin": "https://portal.example"},
+    )
+    assert response.status_code == 413
+    assert response.headers.get("access-control-allow-origin") == "*"
+
+
 def test_through_the_real_app_a_chunked_upload_over_the_limit_is_refused_mid_read(fresh_admission, small_limit):
     from fastapi.testclient import TestClient
 
