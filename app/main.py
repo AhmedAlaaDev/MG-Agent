@@ -3,7 +3,7 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.routers import audit, dynamics, extract, health, invoices, tariffs, ui, vendor_invoices
+from app.api.routers import audit, dynamics, extract, health, invoices, rcl_invoices, rcl_sales, tariffs, ui, vendor_invoices
 
 app = FastAPI(
     title="Professional PDF + OCR + Excel Bill of Lading Extractor",
@@ -26,4 +26,7 @@ app.include_router(extract.router)
 app.include_router(dynamics.router)
 app.include_router(invoices.router)
 app.include_router(vendor_invoices.router)
+app.include_router(rcl_invoices.router)
+app.include_router(rcl_sales.router)
+app.include_router(rcl_sales.legacy_router)
 app.include_router(tariffs.router)

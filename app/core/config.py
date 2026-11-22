@@ -40,6 +40,19 @@ class Settings(BaseSettings):
     gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
     gemini_model: str = Field(default="gemini-3-pro-preview", alias="GEMINI_MODEL")
 
+    # NestJS backend that stages RCL invoices. Empty disables the submit endpoint.
+    rcl_backend_base_url: str = Field(default="", alias="RCL_BACKEND_BASE_URL")
+
+    # RCL Sales extraction limits. Defaults come from the single-machine benchmarks in scripts/benchmarks.
+    rcl_batch_max_files: int = Field(default=32, alias="RCL_BATCH_MAX_FILES")
+    rcl_batch_max_total_bytes: int = Field(default=50_000_000, alias="RCL_BATCH_MAX_TOTAL_BYTES")
+    rcl_extract_workers: int = Field(default=4, alias="RCL_EXTRACT_WORKERS")
+    rcl_document_timeout_seconds: float = Field(default=60.0, alias="RCL_DOCUMENT_TIMEOUT_SECONDS")
+    rcl_max_concurrent_requests: int = Field(default=8, alias="RCL_MAX_CONCURRENT_REQUESTS")
+    rcl_user_max_concurrent_requests: int = Field(default=2, alias="RCL_USER_MAX_CONCURRENT_REQUESTS")
+    rcl_max_pending_documents: int = Field(default=64, alias="RCL_MAX_PENDING_DOCUMENTS")
+    rcl_retry_after_seconds: int = Field(default=5, alias="RCL_RETRY_AFTER_SECONDS")
+
     # Post-extraction CRM business rules (freight→booking, load type, TEUs, totals).
     custom_business_rules_enabled: bool = Field(
         default=True, alias="CUSTOM_BUSINESS_RULES_ENABLED"
