@@ -9,7 +9,7 @@ import pytest
 import requests
 from fastapi.testclient import TestClient
 
-from app.api.routers import rcl_sales
+from app.application import rcl_admission
 from app.application.rcl_admission import Admission, caller_key
 from app.core.config import settings
 from app.main import app
@@ -164,7 +164,8 @@ def test_a_batch_over_the_total_byte_limit_is_refused_for_the_whole_request(monk
 
 
 def test_a_slow_document_times_out_on_its_own_result(monkeypatch, no_outbound):
-    monkeypatch.setattr(settings, "rcl_document_timeout_seconds", 1e-6)
+    # A zero timeout is already past when the parse starts, so the outcome does not depend on the clock.
+    monkeypatch.setattr(settings, "rcl_document_timeout_seconds", 0.0)
     name = REAL_NAMES[0]
     body = _post([_part(name, _real(name)), _part(name, _real(name))]).json()
     assert [item["status"] for item in body["results"]] == [504, 504]
@@ -173,11 +174,14 @@ def test_a_slow_document_times_out_on_its_own_result(monkeypatch, no_outbound):
 
 def test_a_caller_over_its_own_limit_gets_429_with_retry_after(monkeypatch, no_outbound):
     admission = Admission(max_requests=8, max_user_requests=1, max_documents=64, retry_after_seconds=7)
-    monkeypatch.setattr(rcl_sales, "ADMISSION", admission)
+    monkeypatch.setattr(rcl_admission, "ADMISSION", admission)
     name = REAL_NAMES[0]
-    with admission.admit(caller_key("Ticket alice", "testclient"), 1):
+    held = admission.begin(caller_key("Ticket alice", "testclient"))
+    try:
         refused = _post([_part(name, _real(name))], headers={"Authorization": "Ticket alice"})
         other = _post([_part(name, _real(name))], headers={"Authorization": "Ticket bob"})
+    finally:
+        held.close()
     assert refused.status_code == 429
     assert refused.json()["error"]["code"] == "USER_CONCURRENCY_LIMIT"
     assert refused.headers["Retry-After"] == "7"
@@ -186,10 +190,13 @@ def test_a_caller_over_its_own_limit_gets_429_with_retry_after(monkeypatch, no_o
 
 def test_the_service_at_its_global_limit_gets_503_with_retry_after(monkeypatch, no_outbound):
     admission = Admission(max_requests=1, max_user_requests=5, max_documents=64, retry_after_seconds=3)
-    monkeypatch.setattr(rcl_sales, "ADMISSION", admission)
+    monkeypatch.setattr(rcl_admission, "ADMISSION", admission)
     name = REAL_NAMES[0]
-    with admission.admit(caller_key("Ticket carol", "testclient"), 1):
+    held = admission.begin(caller_key("Ticket carol", "testclient"))
+    try:
         busy = _post([_part(name, _real(name))], headers={"Authorization": "Ticket dave"})
+    finally:
+        held.close()
     assert busy.status_code == 503
     assert busy.json()["error"]["code"] == "SERVICE_BUSY"
     assert busy.headers["Retry-After"] == "3"
@@ -197,7 +204,7 @@ def test_the_service_at_its_global_limit_gets_503_with_retry_after(monkeypatch, 
 
 def test_a_batch_larger_than_the_pending_document_budget_is_refused(monkeypatch, no_outbound):
     admission = Admission(max_requests=8, max_user_requests=8, max_documents=2, retry_after_seconds=5)
-    monkeypatch.setattr(rcl_sales, "ADMISSION", admission)
+    monkeypatch.setattr(rcl_admission, "ADMISSION", admission)
     name = REAL_NAMES[0]
     response = _post([_part(name, _real(name))] * 3)
     assert response.status_code == 503
@@ -206,7 +213,7 @@ def test_a_batch_larger_than_the_pending_document_budget_is_refused(monkeypatch,
 
 def test_admission_is_released_after_success_and_after_a_refused_batch(monkeypatch, no_outbound):
     admission = Admission(max_requests=8, max_user_requests=2, max_documents=64, retry_after_seconds=5)
-    monkeypatch.setattr(rcl_sales, "ADMISSION", admission)
+    monkeypatch.setattr(rcl_admission, "ADMISSION", admission)
     monkeypatch.setattr(settings, "rcl_batch_max_total_bytes", 10)
     name = REAL_NAMES[0]
     assert _post([_part(name, _real(name))]).status_code == 413

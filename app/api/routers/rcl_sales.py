@@ -21,8 +21,10 @@ import hashlib
 from fastapi import APIRouter, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
 
+from app.api.rcl_upload_guard import TICKET_SCOPE_KEY
 from app.api.routers.rcl_invoices import forward_stage_request
-from app.application.rcl_admission import Admission, AdmissionRejected, caller_key
+from app.application import rcl_admission
+from app.application.rcl_admission import AdmissionRejected, caller_key
 from app.application.rcl_invoice_contract import build_failure_envelope, build_submission_rejection
 from app.application.rcl_nestjs_contract import backend_gaps, build_stage_request
 from app.application.rcl_sales import build_rcl_sales_extraction
@@ -38,13 +40,6 @@ from app.infrastructure.pdf.rcl_extraction_worker import extract_in_pool
 router = APIRouter(prefix="/api/rcl-sales", tags=["RCL Sales"])
 # Hidden alias routes for existing callers. Excluded from OpenAPI.
 legacy_router = APIRouter()
-
-ADMISSION = Admission(
-    max_requests=settings.rcl_max_concurrent_requests,
-    max_user_requests=settings.rcl_user_max_concurrent_requests,
-    max_documents=settings.rcl_max_pending_documents,
-    retry_after_seconds=settings.rcl_retry_after_seconds,
-)
 
 _UNSUPPORTED_TEMPLATE_CODES = frozenset({"UNSUPPORTED_RCL_INVOICE_TEMPLATE", "UNSUPPORTED_PAGE_COUNT"})
 _OPERATIONAL_STATUS = {"DOCUMENT_TIMEOUT": 504, "EXTRACTION_UNAVAILABLE": 503}
@@ -308,14 +303,22 @@ async def extract_rcl_sales(
             f"A request may contain at most {settings.rcl_batch_max_files} PDFs.",
         )
         return JSONResponse(status_code=rejected.status, content=rejected.body)
-    key = caller_key(authorization, request.client.host if request.client else None)
+    # The upload guard takes the request ticket before the body is read. Without it, take one here.
+    ticket = request.scope.get(TICKET_SCOPE_KEY)
+    owns_ticket = ticket is None
     try:
-        with ADMISSION.admit(key, len(uploads)):
-            return await _run_extraction(uploads, review)
+        if owns_ticket:
+            key = caller_key(authorization, request.client.host if request.client else None)
+            ticket = rcl_admission.ADMISSION.begin(key)
+        ticket.reserve_documents(len(uploads))
+        return await _run_extraction(uploads, review)
     except AdmissionRejected as rejected:
         return _admission_response(rejected)
     except _Rejected as rejected:
         return JSONResponse(status_code=rejected.status, content=rejected.body)
+    finally:
+        if owns_ticket and ticket is not None:
+            ticket.close()
 
 
 @router.post(

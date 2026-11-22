@@ -45,9 +45,12 @@ class Settings(BaseSettings):
 
     # RCL Sales extraction limits. Defaults come from the single-machine benchmarks in scripts/benchmarks.
     rcl_batch_max_files: int = Field(default=32, alias="RCL_BATCH_MAX_FILES")
-    rcl_batch_max_total_bytes: int = Field(default=50_000_000, alias="RCL_BATCH_MAX_TOTAL_BYTES")
+    rcl_batch_max_total_bytes: int = Field(default=25_000_000, alias="RCL_BATCH_MAX_TOTAL_BYTES")
+    # Allowance for multipart framing and form fields on top of the PDF bytes. The upload guard refuses
+    # a request above total + overhead before it is read.
+    rcl_request_overhead_bytes: int = Field(default=1_000_000, alias="RCL_REQUEST_OVERHEAD_BYTES")
     rcl_extract_workers: int = Field(default=4, alias="RCL_EXTRACT_WORKERS")
-    rcl_document_timeout_seconds: float = Field(default=60.0, alias="RCL_DOCUMENT_TIMEOUT_SECONDS")
+    rcl_document_timeout_seconds: float = Field(default=60.0, gt=0, alias="RCL_DOCUMENT_TIMEOUT_SECONDS")
     rcl_max_concurrent_requests: int = Field(default=8, alias="RCL_MAX_CONCURRENT_REQUESTS")
     rcl_user_max_concurrent_requests: int = Field(default=2, alias="RCL_USER_MAX_CONCURRENT_REQUESTS")
     rcl_max_pending_documents: int = Field(default=64, alias="RCL_MAX_PENDING_DOCUMENTS")

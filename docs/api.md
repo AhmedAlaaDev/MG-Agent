@@ -253,9 +253,10 @@ Send the multipart field `file` once per PDF. With one file, the response is exa
 | Setting (environment variable) | Default | Effect |
 |---|---|---|
 | `RCL_BATCH_MAX_FILES` | 32 | More files in one request: 422 `TOO_MANY_FILES` |
-| `RCL_BATCH_MAX_TOTAL_BYTES` | 50,000,000 | Accepted PDFs in one request over this total: 413 `BATCH_TOO_LARGE` |
+| `RCL_BATCH_MAX_TOTAL_BYTES` | 25,000,000 | PDF bytes accepted in one request over this total: 413 `BATCH_TOO_LARGE` |
+| `RCL_REQUEST_OVERHEAD_BYTES` | 1,000,000 | Allowance for multipart framing. A request above total + overhead is refused before it is read: 413 `FILE_TOO_LARGE` |
 | `RCL_EXTRACT_WORKERS` | 4 | Worker processes that parse PDFs (one per physical core on the benchmark machine) |
-| `RCL_DOCUMENT_TIMEOUT_SECONDS` | 60 | Per-document parse timeout |
+| `RCL_DOCUMENT_TIMEOUT_SECONDS` | 60 | Per-document parse timeout, counted from when the worker is ready. Must be greater than 0 |
 | `RCL_MAX_CONCURRENT_REQUESTS` | 8 | Requests admitted at once in this process: 503 `SERVICE_BUSY` beyond it |
 | `RCL_USER_MAX_CONCURRENT_REQUESTS` | 2 | Requests admitted at once for one caller: 429 `USER_CONCURRENCY_LIMIT` beyond it |
 | `RCL_MAX_PENDING_DOCUMENTS` | 64 | PDFs admitted at once in this process (all callers): 503 `SERVICE_BUSY` beyond it |
@@ -263,9 +264,46 @@ Send the multipart field `file` once per PDF. With one file, the response is exa
 
 Per-file size (`MAX_PDF_BYTES`, 10 MB) and page count (the FAR137 template check) are unchanged.
 
-Admission control refuses at once and never queues. A caller is identified by a SHA-256 hash of the `Authorization` header, so the credential itself is not stored or logged. A request without that header is keyed by client address. Limits apply to one uvicorn process; they are not shared between instances. Admission runs after the upload is received, so it bounds parsing and memory use, not upload bandwidth.
+Admission control refuses at once and never queues. It runs before the body is read: an upload that is over its caller's limit, or that the process cannot take, is refused without being buffered. A caller is identified by a SHA-256 hash of the `Authorization` header, so the credential itself is not stored or logged. A request without that header is keyed by client address. The document budget (`RCL_MAX_PENDING_DOCUMENTS`) is checked once the upload has been parsed.
 
-Extraction runs in a process pool and is awaited, so the event loop stays free while PDFs are parsed. `POST /api/rcl-sales/submit` is unchanged and still parses in the request.
+Identity: FastAPI does not verify Ticket or Bearer tokens, and calling the backend on every extraction is not allowed. The per-caller limit therefore counts tokens, not verified users. A caller who holds several valid tokens gets one slot per token. The global limits still hold.
+
+Size: a request whose body is over `RCL_BATCH_MAX_TOTAL_BYTES + RCL_REQUEST_OVERHEAD_BYTES` is refused with 413 before any byte is read (when `Content-Length` declares it), or at the first byte past that limit (when the length is not declared). Memory: `RCL_MAX_CONCURRENT_REQUESTS` requests may each hold up to `RCL_BATCH_MAX_TOTAL_BYTES` of PDF bytes in memory at once (8 × 25 MB = 200 MB with the defaults). Measured server-plus-worker memory stayed between 395 and 431 MB across every run below.
+
+Parsing: each PDF is parsed in its own worker process, and the event loop is not blocked. Measured on this machine (Python 3.11.15, Windows, 4 physical cores):
+
+| Event | Measured |
+|---|---|
+| Cold worker start (spawn, import, first parse) | 2.8 s |
+| Worker killed after a crash: result returned | 15 ms (`EXTRACTION_UNAVAILABLE`); replacement ready after 2.8 s |
+| Document timeout: result returned at the configured limit | 1.0 s for a 1.0 s limit (`DOCUMENT_TIMEOUT`); replacement ready after 2.8 s |
+| Request cancelled while parsing: call returns | 0.0 s; worker killed |
+| Server killed while workers are idle: workers still alive 5 s later | 0 of 4 |
+
+The timeout counts from when the worker reports ready, so a cold start does not consume it. Limits are per process, so run one uvicorn process per instance (the Dockerfile does). If `WEB_CONCURRENCY` is greater than 1, the server logs a warning, because the limits would multiply.
+
+`POST /api/rcl-sales/submit` is unchanged and still parses in the request.
+
+### Measured capacity (RCL Sales extraction)
+
+Measured on one Windows machine (Intel i5-10300H, 4 physical cores), Python 3.11.15, FastAPI 0.115.6, uvicorn 0.34.0, PyMuPDF 1.25.1, `python -m uvicorn main:app` with the default settings. The clients ran on the same machine. Latency figures are client-side. Scripts: `scripts/benchmarks/sustained_bench.py` and `integrity_fairness.py`.
+
+| Scenario | Requests | Result | Accepted files/s | Accepted p50 / p95 / p99 | Memory (server + workers) |
+|---|---|---|---|---|---|
+| Sustained, 4 callers × 8 files, 300 s | 18,474 | 18,474 × 200, 0 errors | 493 | 59 / 90 / 151 ms | 396–398 MB |
+| One caller, 8 clients × 8 files, 30 s | 4,661 | 975 × 200, 3,686 × 429, all with `Retry-After`, 0 errors | 260 | 65 / 92 / 115 ms | 398–411 MB |
+| Two callers, 2 × 32 files, 60 s | 872 | 872 × 200, 0 errors | 464 | 130 / 194 / 263 ms | 400–404 MB |
+| 50 callers, 16 clients × 4 files, 60 s | 10,863 | 5,391 × 200, 5,472 × 503, all with `Retry-After`, 0 errors | 359 | 112 / 197 / 274 ms | 400–402 MB |
+| 100 clients, 500 callers, 1 file, 60 s | 7,755 | 7,059 × 200, 696 × 503, all with `Retry-After`, 0 errors | 116 | 427 / 2,794 / 5,128 ms | 401–410 MB |
+| 500 simultaneous clients, 500 callers, 1 file, 30 s | 1,962 | 1,149 × 200, 813 × 503, all with `Retry-After`, 0 errors | 35 | 4,212 / 21,170 / 26,461 ms | up to 431 MB |
+
+Integrity: 320 batches of 8 mixed fixtures from 8 concurrent callers (2,560 results), each compared with its single-file reference. Missing 0, duplicated 0, reordered 0, mismatched 0, failed 0.
+
+Small uploads during large batches: a one-file probe took 26 ms at p50 (95th percentile 42 ms) when alone. While two 32-file batches ran, its p50 was 62 ms and its 95th percentile 95 ms. But 19 of 199 probes (10%) were refused with 503. The global document budget (64) was full, so the probe had no room.
+
+Safe limits from these measurements (this machine, default settings): about 4 to 8 concurrent callers, with batches of up to 8 files, sustain roughly 300 to 490 files/s with p95 under 100 ms. At 16 callers the service still refuses rather than failing, but the admitted requests take about 200 ms at p95. At 500 simultaneous connections, the refusals are correct and no request fails, but admitted requests take 4 to 21 s. Do not expose this path to hundreds of interactive users on one 4-core instance.
+
+Limitations: one process; counters are in memory; the 500-connection latency includes the client's CPU use on the same machine, and that was not separated from server time; a small request can be refused while large batches hold the document budget; per-caller limits count tokens, not verified users.
 
 ## Audit and UI
 
