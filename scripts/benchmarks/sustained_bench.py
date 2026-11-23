@@ -23,6 +23,31 @@ import time
 import httpx
 
 DEFAULT_ENDPOINT = "/api/rcl-sales/extract"
+
+# Set from --jwt-tenant. Each simulated caller then sends an unsigned JWT-shaped token that the application checks
+# (organisation audience, tenant, expiry) before Dynamics is asked. Signatures are not checked here.
+JWT_TENANT = ""
+JWT_ORG = ""
+
+
+_TOKENS: dict[int, str] = {}
+
+
+def jwt_for(number: int) -> str:
+    """One token per simulated caller, reused for every request, as a real client does."""
+    import base64
+    import json as _json
+
+    if number in _TOKENS:
+        return _TOKENS[number]
+
+    def part(data):
+        return base64.urlsafe_b64encode(_json.dumps(data).encode()).decode().rstrip("=")
+
+    oid = f"{number:08x}-0000-4000-8000-{number:012x}"
+    payload = {"aud": JWT_ORG, "tid": JWT_TENANT, "idtyp": "user", "oid": oid, "exp": time.time() + 3600}
+    _TOKENS[number] = f"{part({'alg': 'none'})}.{part(payload)}.sig"
+    return _TOKENS[number]
 ACTIVE_ENDPOINT = DEFAULT_ENDPOINT
 
 
@@ -73,18 +98,26 @@ async def client_loop(
         batch = [files[(sequence + offset) % len(files)] for offset in range(per_request)]
         sequence += per_request
         parts = [("file", (name, data, "application/pdf")) for name, data in batch]
-        headers = {"Authorization": f"Bearer user-{index % users}-token"} if users else {}
+        headers = {"Authorization": "Bearer " + (jwt_for(index % users) if JWT_TENANT else f"user-{index % users}-token")} if users else {}
         started = time.perf_counter_ns()
         try:
             response = await client.post(base + ACTIVE_ENDPOINT, files=parts, headers=headers, timeout=600)
             status = response.status_code
             retry_after = response.headers.get("retry-after")
             accepted = status == 200  # admitted and processed, even if some files inside failed
+            code = None
+            if status != 200:
+                try:
+                    body = response.json()
+                    code = (body.get("error") or body.get("detail") or {}).get("code")
+                except ValueError:
+                    code = None
         except httpx.HTTPError as exc:
-            status, retry_after, accepted = type(exc).__name__, None, False
+            status, retry_after, accepted, code = type(exc).__name__, None, False, None
         outcomes.append(
             {
                 "status": status,
+                "code": code,
                 "latency_ms": (time.perf_counter_ns() - started) / 1e6,
                 "files": len(batch),
                 "retry_after": retry_after,
@@ -124,7 +157,7 @@ async def run(args) -> dict:
     latencies = [o["latency_ms"] for o in accepted]
     statuses: dict[str, int] = {}
     for outcome in outcomes:
-        key = str(outcome["status"])
+        key = str(outcome["status"]) + (f":{outcome['code']}" if outcome.get("code") else "")
         statuses[key] = statuses.get(key, 0) + 1
     retry_expected = [o for o in outcomes if o["status"] in (429, 503)]
     working = [s for s in samples if s > 0]
@@ -162,9 +195,13 @@ def main() -> None:
     parser.add_argument("--users", type=int, default=0, help="distinct tokens to rotate; 0 = no Authorization")
     parser.add_argument("--files-per-request", type=int, default=1)
     parser.add_argument("--endpoint", default=DEFAULT_ENDPOINT, help="extract route to load")
+    parser.add_argument("--jwt-tenant", default="", help="send JWT-shaped tokens for this tenant")
+    parser.add_argument("--jwt-org", default="", help="audience of those tokens (the Dynamics organisation URL)")
     parser.add_argument("--sample-seconds", type=float, default=3.0)
     args = parser.parse_args()
+    global JWT_TENANT, JWT_ORG
     ACTIVE_ENDPOINT = args.endpoint
+    JWT_TENANT, JWT_ORG = args.jwt_tenant, (args.jwt_org.rstrip("/") + "/" if args.jwt_org else "")
     print(json.dumps(asyncio.run(run(args))), flush=True)
 
 
