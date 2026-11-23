@@ -2,17 +2,19 @@
 
 The browser sends `Authorization: Ticket <ticketId>`, exactly as it does to the Operation backend. This module checks
 that Ticket against its Dataverse record, the way the backend does (apps/backend/src/modules/security/auth/auth.service.ts
-and guards/auth.guard.ts), and then applies the RCL role policy:
+and guards/auth.guard.ts), and then applies the RCL access rules:
 
 1. Format: the scheme is `Ticket` and the id is a GUID. Bearer tokens are refused, so a service or application token
    can never act as a person.
 2. Ticket record: it exists, its state is active (statecode 0, statuscode 1), and it has not expired. Expiry is the
    record's `createdon` plus TICKET_EXPIRY_SECONDS, the backend's expiry rule. The backend's TICKET_EXPIRY must have the
-   same value. This module never writes to the record. The backend deactivates expired tickets when it sees them.
-3. User: the ticket's `createdby` system user exists and is not disabled. The user's live security roles are read from
-   systemuserroles_association, as the backend does.
-4. Policy: the user must hold a role named in RCL_ALLOWED_ROLES (extraction) or RCL_SUBMIT_ALLOWED_ROLES (submission).
-   When the list is empty, nothing is allowed. No role is assumed.
+   same value. This module never writes to the record. Tickets are reusable until they expire, as in the backend.
+3. Person: the ticket's `createdby` system user exists, is not disabled, is not an application or integration user, and
+   has a directory identity. Its effective security roles (direct and team-inherited) come from Dataverse, as the
+   backend reads them (RetrieveAadUserRoles).
+4. Access. Extraction needs a verified person. That is the MG Operation access the Ticket already grants. If
+   RCL_ALLOWED_ROLES is set, the person must also hold one of its roles; no role is invented here. Submission also needs
+   RCL_SUBMIT_ALLOWED_ROLES: an empty list denies it, because financial authorization must be established.
 
 A verified result is cached for at most CACHE_SECONDS and never beyond the ticket's own expiry, so a revoked or disabled
 user loses access within that window. Only the verified user id and role names are cached.
@@ -106,19 +108,35 @@ def check_ticket(ticket_record: dict[str, Any] | None, now: float, expiry_second
     return user_id, expires_at
 
 
-def check_user(user_record: dict[str, Any] | None) -> frozenset[str]:
-    """Check the Dynamics user. Returns the user's live security role names. Raises AuthRejected."""
+def check_person(user_record: dict[str, Any] | None) -> str:
+    """Check the Ticket's Dynamics user is an active person. Returns the directory object id. Raises AuthRejected."""
     if user_record is None:
         raise AuthRejected(403, "USER_NOT_FOUND", "The Ticket's user is not a Dynamics system user.")
     if user_record.get("isdisabled") is True:
         raise AuthRejected(403, "USER_DISABLED", "The Dynamics user is disabled.")
-    return frozenset(
-        str(role["name"]) for role in user_record.get("systemuserroles_association") or [] if role.get("name")
-    )
+    if user_record.get("applicationid") or user_record.get("isintegrationuser") is True:
+        raise AuthRejected(403, "NOT_A_PERSON",
+                           "The Ticket belongs to an application or integration identity, not to a person.")
+    directory_id = str(user_record.get("azureactivedirectoryobjectid") or "").lower()
+    if not _GUID.match(directory_id):
+        raise AuthRejected(403, "USER_NO_DIRECTORY_IDENTITY", "The Dynamics user has no directory identity.")
+    return directory_id
+
+
+def merge_roles(user_record: dict[str, Any], effective_roles: list[dict[str, Any]]) -> frozenset[str]:
+    """Role names from the effective roles (direct and team-inherited) and the direct roles. Names only, no ids."""
+    names: set[str] = set()
+    for row in effective_roles:
+        if row.get("name"):
+            names.add(str(row["name"]))
+    for row in user_record.get("systemuserroles_association") or []:
+        if isinstance(row, dict) and row.get("name"):
+            names.add(str(row["name"]))
+    return frozenset(names)
 
 
 def require_any_role(principal: Principal, allowed: list[str], *, action: str) -> None:
-    """The policy check. An empty policy denies everyone, so no role is assumed."""
+    """Refuse unless the person holds one of the allowed roles. An empty list denies everyone."""
     if not allowed:
         raise AuthRejected(403, "ROLE_POLICY_NOT_CONFIGURED",
                            f"No Dynamics role is configured for {action}. Access is denied until the policy is set.")
@@ -126,6 +144,18 @@ def require_any_role(principal: Principal, allowed: list[str], *, action: str) -
     held = {role.casefold() for role in principal.roles}
     if not wanted & held:
         raise AuthRejected(403, "FORBIDDEN", f"The Dynamics user does not hold a role permitted for {action}.")
+
+
+def require_extraction_access(principal: Principal, restricted_to: list[str]) -> None:
+    """A verified person may extract. A role list, when configured, narrows it. No role is invented here."""
+    if not restricted_to:
+        return
+    require_any_role(principal, restricted_to, action="RCL extraction")
+
+
+def require_submission_access(principal: Principal, allowed: list[str]) -> None:
+    """Financial submission needs an explicit, configured role. An empty list denies it."""
+    require_any_role(principal, allowed, action="RCL financial submission")
 
 
 class TicketVerifier:
@@ -175,10 +205,15 @@ class TicketVerifier:
             user_record = store.fetch_user_with_roles(user_id)
         except TicketStoreUnavailable as exc:
             raise AuthUnavailable("Dynamics could not be asked for the Ticket's user.") from exc
-        roles = check_user(user_record)
+        directory_id = check_person(user_record)
 
-        principal = Principal(user_id=user_id, roles=roles, ticket_id=ticket_id,
-                              expires_at=ticket_expires)
+        try:
+            effective = store.fetch_effective_roles(directory_id)
+        except TicketStoreUnavailable as exc:
+            raise AuthUnavailable("Dynamics could not be asked for the user's roles.") from exc
+        roles = merge_roles(user_record, effective)
+
+        principal = Principal(user_id=user_id, roles=roles, ticket_id=ticket_id, expires_at=ticket_expires)
         lifetime = min(float(self._cache_seconds()), max(0.0, ticket_expires - now))
         with self._lock:
             self._cache[key] = (principal, now_mono + lifetime)

@@ -8,8 +8,8 @@ body is read:
 2. Identity: the caller must send the MG Operation Ticket (`Authorization: Ticket <id>`). The Ticket is checked against
    its Dataverse record, and the creating Dynamics user is checked too (401 for a missing, invalid, inactive or
    expired Ticket; 503 when Dynamics cannot be asked). See app/application/mg_operation_auth.py.
-3. Permission: the user must hold a configured security role. Extraction needs RCL_ALLOWED_ROLES. Financial submission
-   needs RCL_ALLOWED_ROLES and RCL_SUBMIT_ALLOWED_ROLES (403 when not). An empty policy denies everyone.
+3. Access: extraction needs a verified active person (the Ticket's user). RCL_ALLOWED_ROLES, when set, narrows it.
+   Financial submission also needs RCL_SUBMIT_ALLOWED_ROLES, and an empty list denies submission (403).
 4. Admission: per-user and global request limits, keyed by the verified Dynamics user id. 429 or 503 with Retry-After.
 
 The admission ticket is put in the ASGI scope for the route to reserve documents against, and it is closed when
@@ -25,7 +25,12 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 
 from app.application import mg_operation_auth, rcl_admission
-from app.application.mg_operation_auth import AuthRejected, AuthUnavailable, require_any_role
+from app.application.mg_operation_auth import (
+    AuthRejected,
+    AuthUnavailable,
+    require_extraction_access,
+    require_submission_access,
+)
 from app.application.rcl_admission import AdmissionRejected, user_key
 from app.core.config import settings
 
@@ -97,13 +102,9 @@ class RclUploadGuard:
 
         try:
             principal = await run_in_threadpool(mg_operation_auth.VERIFIER.verify, headers.get("authorization"))
-            require_any_role(principal, configured_roles(settings.rcl_allowed_roles), action="RCL extraction")
+            require_extraction_access(principal, configured_roles(settings.rcl_allowed_roles))
             if scope["path"] in SUBMIT_PATHS:
-                require_any_role(
-                    principal,
-                    configured_roles(settings.rcl_submit_allowed_roles),
-                    action="RCL financial submission",
-                )
+                require_submission_access(principal, configured_roles(settings.rcl_submit_allowed_roles))
         except AuthRejected as rejected:
             extra = {"WWW-Authenticate": 'Ticket realm="mg-operation"'} if rejected.status_code == 401 else {}
             await _send_json(send, rejected.status_code, rejected.code, rejected.message, extra)

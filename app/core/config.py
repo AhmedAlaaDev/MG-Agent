@@ -58,8 +58,9 @@ class Settings(BaseSettings):
     # MG Operation Ticket verification (see app/application/mg_operation_auth.py). The expiry must equal the Operation
     # backend's TICKET_EXPIRY (default 10 minutes).
     ticket_expiry_seconds: int = Field(default=600, gt=0, alias="TICKET_EXPIRY_SECONDS")
-    # The Dynamics security roles allowed to use RCL extraction, and those allowed to submit. Comma-separated role
-    # names. Empty means no one is allowed: no role is assumed.
+    # Optional extra role restriction for RCL extraction (comma-separated role names). Empty means any verified active
+    # person with an MG Operation Ticket may extract. Financial submission needs RCL_SUBMIT_ALLOWED_ROLES, and an empty
+    # list denies submission.
     rcl_allowed_roles: str = Field(default="", alias="RCL_ALLOWED_ROLES")
     rcl_submit_allowed_roles: str = Field(default="", alias="RCL_SUBMIT_ALLOWED_ROLES")
     # How long a verified Ticket result is trusted before Dynamics is asked again. Never longer than the ticket itself.
