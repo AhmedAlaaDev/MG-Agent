@@ -7,8 +7,9 @@ over its own limit) or 503 (the process is over its global limit), both with Ret
 Counters are in memory and belong to one process. Run one uvicorn process per instance, as the Dockerfile
 does; each extra process would add its own limits.
 
-Callers are keyed by their verified Dynamics user id (see app/application/rcl_caller_auth.py). Requests are
-refused before this point unless the caller is verified, so no key is derived from an unverified value.
+Callers are keyed by their verified Dynamics user id (see app/application/mg_operation_auth.py). Requests are
+refused before this point unless the caller's MG Operation Ticket is verified, so no key is derived from an
+unverified value.
 """
 
 from __future__ import annotations

@@ -82,8 +82,8 @@ async def extract_rcl_costs(
     if ticket is None:
         return JSONResponse(
             status_code=401,
-            content={"success": False, "error": _error("AUTHORIZATION_REQUIRED", "Send a Dynamics Bearer token.")},
-            headers={"WWW-Authenticate": 'Bearer realm="rcl-costs"'},
+            content={"success": False, "error": _error("AUTHORIZATION_REQUIRED", "Send the MG Operation Ticket.")},
+            headers={"WWW-Authenticate": 'Ticket realm="mg-operation"'},
         )
     try:
         ticket.reserve_documents(min(len(uploads), _request_width()))

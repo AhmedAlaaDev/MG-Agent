@@ -15,7 +15,7 @@ from app.core.config import settings
 from app.main import app
 from test_rcl_sales_real_invoices import GOLDEN, REAL
 
-client = TestClient(app, headers={"Authorization": "Bearer test-user-token"})
+client = TestClient(app, headers={"Authorization": "Ticket a0000000-0000-4000-8000-000000000001"})
 EXTRACT = "/api/rcl-sales/extract"
 REAL_NAMES = [golden.file for golden in GOLDEN]
 
@@ -136,7 +136,7 @@ def test_order_is_kept_under_concurrent_batches(no_outbound):
     def send(index: int):
         ordered = names[index:] + names[:index]
         parts = [_part(name, _real(name)) for name in ordered]
-        response = _post(parts, headers={"Authorization": f"Bearer user-{index}-token"})
+        response = _post(parts, headers={"Authorization": f"Ticket a0000000-0000-4000-8000-{index:012x}"})
         return ordered, response
 
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -178,8 +178,8 @@ def test_a_caller_over_its_own_limit_gets_429_with_retry_after(monkeypatch, no_o
     name = REAL_NAMES[0]
     held = admission.begin(user_key("aaaaaaaa-0000-4000-8000-00000000000a"))
     try:
-        refused = _post([_part(name, _real(name))], headers={"Authorization": "Bearer user-a-token"})
-        other = _post([_part(name, _real(name))], headers={"Authorization": "Bearer user-b-token"})
+        refused = _post([_part(name, _real(name))], headers={"Authorization": "Ticket a0000000-0000-4000-8000-00000000000a"})
+        other = _post([_part(name, _real(name))], headers={"Authorization": "Ticket a0000000-0000-4000-8000-00000000000b"})
     finally:
         held.close()
     assert refused.status_code == 429
@@ -194,7 +194,7 @@ def test_the_service_at_its_global_limit_gets_503_with_retry_after(monkeypatch, 
     name = REAL_NAMES[0]
     held = admission.begin(user_key("bbbbbbbb-0000-4000-8000-00000000000b"))
     try:
-        busy = _post([_part(name, _real(name))], headers={"Authorization": "Bearer user-a-token"})
+        busy = _post([_part(name, _real(name))], headers={"Authorization": "Ticket a0000000-0000-4000-8000-00000000000a"})
     finally:
         held.close()
     assert busy.status_code == 503

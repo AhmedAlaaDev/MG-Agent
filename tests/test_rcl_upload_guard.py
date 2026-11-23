@@ -14,7 +14,7 @@ from app.core.config import settings
 ZERO = {"activeRequests": 0, "activeDocuments": 0, "activeCallers": 0}
 USER_A = "aaaaaaaa-0000-4000-8000-00000000000a"
 USER_B = "bbbbbbbb-0000-4000-8000-00000000000b"
-BEARER = ("authorization", "Bearer test-user-token")
+BEARER = ("authorization", "Ticket a0000000-0000-4000-8000-000000000001")
 
 
 class Recorder:
@@ -146,7 +146,7 @@ def test_a_verified_user_over_its_limit_is_refused_before_the_body_is_read(monke
             reached.append(True)
 
         recorder = Recorder([b"x"])
-        sent = run(app, scope_for([("authorization", "Bearer user-a-token")]), recorder)
+        sent = run(app, scope_for([("authorization", "Ticket a0000000-0000-4000-8000-00000000000a")]), recorder)
         assert sent[0]["status"] == 429
         assert body_of(sent)["error"]["code"] == "USER_CONCURRENCY_LIMIT"
         assert dict(sent[0]["headers"])[b"retry-after"] == b"7"
@@ -162,7 +162,7 @@ def test_the_process_over_its_global_limit_is_refused_before_the_body_is_read(mo
     held = admission.begin(user_key(USER_B))
     try:
         recorder = Recorder([b"x"])
-        sent = run(reading_app, scope_for([("authorization", "Bearer user-a-token")]), recorder)
+        sent = run(reading_app, scope_for([("authorization", "Ticket a0000000-0000-4000-8000-00000000000a")]), recorder)
         assert sent[0]["status"] == 503
         assert body_of(sent)["error"]["code"] == "SERVICE_BUSY"
         assert recorder.calls == 0
@@ -178,7 +178,7 @@ def test_through_the_real_app_an_oversized_declared_upload_is_refused_with_413(f
     response = TestClient(app).post(
         EXTRACT_PATH,
         content=b"x" * 5000,
-        headers={"content-type": "application/octet-stream", "authorization": "Bearer test-user-token"},
+        headers={"content-type": "application/octet-stream", "authorization": "Ticket a0000000-0000-4000-8000-000000000001"},
     )
     assert response.status_code == 413
     assert response.json()["error"]["code"] == "FILE_TOO_LARGE"
@@ -196,7 +196,7 @@ def test_a_browser_can_read_the_guard_refusal_because_cors_wraps_it(fresh_admiss
         headers={
             "content-type": "application/octet-stream",
             "origin": "https://mgc.crm4.dynamics.com",
-            "authorization": "Bearer test-user-token",
+            "authorization": "Ticket a0000000-0000-4000-8000-000000000001",
         },
     )
     assert response.status_code == 413
@@ -226,7 +226,7 @@ def test_through_the_real_app_a_chunked_upload_over_the_limit_is_refused_mid_rea
         content=chunks(),
         headers={
             "content-type": f"multipart/form-data; boundary={boundary}",
-            "authorization": "Bearer test-user-token",
+            "authorization": "Ticket a0000000-0000-4000-8000-000000000001",
         },
     )
     assert response.status_code == 413

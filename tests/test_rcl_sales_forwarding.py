@@ -20,7 +20,7 @@ from app.main import app
 from paths import PROJECT_ROOT
 from rcl_pdf_builder import build_far137_pdf, make_charge, reference_charges, reference_pdf
 
-client = TestClient(app, headers={"Authorization": "Bearer test-user-token"})
+client = TestClient(app, headers={"Authorization": "Ticket a0000000-0000-4000-8000-000000000001"})
 SUBMIT = "/api/rcl-sales/submit"
 REAL = PROJECT_ROOT / "tests" / "test_fixtures" / "rcl" / "real"
 BASE = "https://backend.example/api/v1"
@@ -71,7 +71,7 @@ def _install(monkeypatch, backend: _Backend) -> _Backend:
     return backend
 
 
-def _submit(pdf: bytes, auth: str | None = "Bearer test-user-token"):
+def _submit(pdf: bytes, auth: str | None = "Ticket a0000000-0000-4000-8000-000000000001"):
     headers = {"Authorization": auth} if auth is not None else {"Authorization": ""}
     return client.post(SUBMIT, files={"file": ("invoice.pdf", pdf, "application/pdf")}, headers=headers)
 
@@ -85,11 +85,11 @@ def _reconciled_pdf() -> bytes:
 def test_the_request_goes_to_the_existing_route_with_the_caller_credentials_unchanged(monkeypatch, configured):
     backend = _install(monkeypatch, _Backend(201, {"stagingStatus": "STAGED"}))
     pdf = _reconciled_pdf()
-    response = _submit(pdf, auth="Bearer test-user-token")
+    response = _submit(pdf, auth="Ticket a0000000-0000-4000-8000-000000000001")
     assert response.status_code == 201
     [call] = backend.calls
     assert call["url"] == BASE + "/rcl-invoice-imports"
-    assert call["headers"] == {"Authorization": "Bearer test-user-token"}
+    assert call["headers"] == {"Authorization": "Ticket a0000000-0000-4000-8000-000000000001"}
     assert call["timeout"] == forwarding.BACKEND_TIMEOUT_SECONDS
 
 

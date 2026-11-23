@@ -8,7 +8,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.caller_identity import DataverseCallerMiddleware
 from app.api.rcl_upload_guard import RclUploadGuard
 from app.api.routers import audit, dynamics, extract, health, invoices, rcl_costs, rcl_invoices, rcl_sales, tariffs, ui, vendor_invoices
-from app.application.rcl_caller_auth import resource_url
 from app.core.config import settings
 
 # The extractor host itself. Pages served from it are same-origin, so this only matters for other callers of the host.
@@ -25,7 +24,7 @@ def cors_origins() -> list[str]:
     configured = [origin.strip().rstrip("/") for origin in settings.cors_allowed_origins.split(",") if origin.strip()]
     if configured:
         return configured
-    organisation = urlsplit(resource_url())
+    organisation = urlsplit((settings.base_url or "https://mgc.crm4.dynamics.com").rstrip("/"))
     return [f"{organisation.scheme}://{organisation.netloc}", EXTRACTOR_ORIGIN]
 
 

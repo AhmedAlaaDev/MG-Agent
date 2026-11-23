@@ -23,9 +23,9 @@ def forwarding_mechanics_without_known_gaps(monkeypatch):
     """These tests cover the forwarding path. The known backend gaps block it by design; see test_rcl_sales_gaps.py."""
     monkeypatch.setattr(sales_router, "backend_gaps", lambda extraction: [])
 
-client = TestClient(app, headers={"Authorization": "Bearer test-user-token"})
+client = TestClient(app, headers={"Authorization": "Ticket a0000000-0000-4000-8000-000000000001"})
 SUBMIT = "/extract/invoice/rcl-import/submit"
-AUTH = {"Authorization": "Bearer test-user-token"}
+AUTH = {"Authorization": "Ticket a0000000-0000-4000-8000-000000000001"}
 
 
 @pytest.fixture

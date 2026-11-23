@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from app.main import app
 from paths import PROJECT_ROOT
 
-client = TestClient(app, headers={"Authorization": "Bearer test-user-token"})
+client = TestClient(app, headers={"Authorization": "Ticket a0000000-0000-4000-8000-000000000001"})
 REAL = PROJECT_ROOT / "tests" / "test_fixtures" / "rcl" / "real"
 EXTRACT = "/api/rcl-sales/extract"
 

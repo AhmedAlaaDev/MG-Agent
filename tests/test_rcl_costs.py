@@ -31,7 +31,7 @@ STANDALONE = {n: REAL / f"invoice_LOPC0002_REGU({n}).pdf" for n in (2, 3, 4, 5)}
 SIXTH = REAL / "invoices_LOPC0002_REGU.pdf"
 FIVE_FILES = [FIVE_PAGE] + [STANDALONE[n] for n in (2, 3, 4, 5)]
 needs_real = pytest.mark.skipif(not FIVE_PAGE.exists(), reason="supplied DP World PDFs are not in tests/test_fixtures/rcl_costs")
-AUTH = {"Authorization": "Bearer test-user-token"}
+AUTH = {"Authorization": "Ticket a0000000-0000-4000-8000-000000000001"}
 client = TestClient(app, headers=AUTH)
 
 # Independently transcribed golden values (the spec's table, checked against the printed text).
@@ -423,13 +423,13 @@ def test_extraction_makes_no_outbound_write_request(monkeypatch):
 
 @needs_real
 def test_simultaneous_authenticated_users_each_get_their_own_results():
-    tokens = [f"user-{n}-token" for n in range(4)]
+    tickets = [f"Ticket a0000000-0000-4000-8000-{n:012x}" for n in range(4)]
 
-    def send(token):
-        response = _post(FIVE_FILES, headers={"Authorization": f"Bearer {token}"})
+    def send(ticket):
+        response = _post(FIVE_FILES, headers={"Authorization": ticket})
         return response.status_code, response.json()["summary"]
 
     with ThreadPoolExecutor(max_workers=4) as pool:
-        outcomes = list(pool.map(send, tokens))
+        outcomes = list(pool.map(send, tickets))
     assert all(status == 200 for status, _ in outcomes)
     assert all(summary["uniqueCostLineCandidates"] == 14 for _, summary in outcomes)

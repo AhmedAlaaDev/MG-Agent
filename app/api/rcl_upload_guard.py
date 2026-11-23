@@ -5,9 +5,12 @@ body is read:
 
 1. Size: a Content-Length above the request limit is refused with 413 FILE_TOO_LARGE. Without a declared
    length, the bytes are counted as they arrive and the request is refused at the first byte past the limit.
-2. Identity: the caller must send a Dynamics Bearer token that Dynamics verifies (401 if not, 503 if Dynamics
-   cannot be asked). See app/application/rcl_caller_auth.py.
-3. Admission: per-user and global request limits, keyed by the verified user id. 429 or 503 with Retry-After.
+2. Identity: the caller must send the MG Operation Ticket (`Authorization: Ticket <id>`). The Ticket is checked against
+   its Dataverse record, and the creating Dynamics user is checked too (401 for a missing, invalid, inactive or
+   expired Ticket; 503 when Dynamics cannot be asked). See app/application/mg_operation_auth.py.
+3. Permission: the user must hold a configured security role. Extraction needs RCL_ALLOWED_ROLES. Financial submission
+   needs RCL_ALLOWED_ROLES and RCL_SUBMIT_ALLOWED_ROLES (403 when not). An empty policy denies everyone.
+4. Admission: per-user and global request limits, keyed by the verified Dynamics user id. 429 or 503 with Retry-After.
 
 The admission ticket is put in the ASGI scope for the route to reserve documents against, and it is closed when
 the request ends, including when it is refused, fails or is cancelled. Other paths pass through unchanged.
@@ -21,9 +24,9 @@ import json
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 
-from app.application import rcl_admission, rcl_caller_auth
+from app.application import mg_operation_auth, rcl_admission
+from app.application.mg_operation_auth import AuthRejected, AuthUnavailable, require_any_role
 from app.application.rcl_admission import AdmissionRejected, user_key
-from app.application.rcl_caller_auth import CallerRejected, CallerUnavailable
 from app.core.config import settings
 
 EXTRACT_PATH = "/api/rcl-sales/extract"
@@ -31,9 +34,10 @@ SUBMIT_PATH = "/api/rcl-sales/submit"
 LEGACY_PARSE_PATH = "/extract/invoice/rcl-import/parse"
 LEGACY_SUBMIT_PATH = "/extract/invoice/rcl-import/submit"
 COSTS_EXTRACT_PATH = "/api/rcl-costs/extract"
+SUBMIT_PATHS = frozenset({SUBMIT_PATH, LEGACY_SUBMIT_PATH})
 PROTECTED_PATHS = frozenset({EXTRACT_PATH, SUBMIT_PATH, LEGACY_PARSE_PATH, LEGACY_SUBMIT_PATH, COSTS_EXTRACT_PATH})
 TICKET_SCOPE_KEY = "rcl.admission_ticket"
-CALLER_SCOPE_KEY = "rcl.user_id"
+PRINCIPAL_SCOPE_KEY = "rcl.principal"
 
 
 class _BodyTooLarge(Exception):
@@ -42,6 +46,10 @@ class _BodyTooLarge(Exception):
 
 def request_limit_bytes() -> int:
     return settings.rcl_batch_max_total_bytes + settings.rcl_request_overhead_bytes
+
+
+def configured_roles(value: str) -> list[str]:
+    return [role.strip() for role in value.split(",") if role.strip()]
 
 
 async def _send_json(
@@ -88,17 +96,19 @@ class RclUploadGuard:
             return
 
         try:
-            user_id = await run_in_threadpool(rcl_caller_auth.CALLERS.verify, headers.get("authorization"))
-        except CallerRejected as rejected:
-            await _send_json(
-                send,
-                401,
-                rejected.code,
-                rejected.message,
-                {"WWW-Authenticate": 'Bearer realm="rcl-sales"'},
-            )
+            principal = await run_in_threadpool(mg_operation_auth.VERIFIER.verify, headers.get("authorization"))
+            require_any_role(principal, configured_roles(settings.rcl_allowed_roles), action="RCL extraction")
+            if scope["path"] in SUBMIT_PATHS:
+                require_any_role(
+                    principal,
+                    configured_roles(settings.rcl_submit_allowed_roles),
+                    action="RCL financial submission",
+                )
+        except AuthRejected as rejected:
+            extra = {"WWW-Authenticate": 'Ticket realm="mg-operation"'} if rejected.status_code == 401 else {}
+            await _send_json(send, rejected.status_code, rejected.code, rejected.message, extra)
             return
-        except CallerUnavailable as unavailable:
+        except AuthUnavailable as unavailable:
             await _send_json(
                 send,
                 503,
@@ -109,7 +119,7 @@ class RclUploadGuard:
             return
 
         try:
-            ticket = rcl_admission.ADMISSION.begin(user_key(user_id))
+            ticket = rcl_admission.ADMISSION.begin(user_key(principal.user_id))
         except AdmissionRejected as rejected:
             await _send_json(
                 send,
@@ -121,7 +131,7 @@ class RclUploadGuard:
             return
 
         scope[TICKET_SCOPE_KEY] = ticket
-        scope[CALLER_SCOPE_KEY] = user_id
+        scope[PRINCIPAL_SCOPE_KEY] = principal
         state = {"received": 0, "too_large": False, "started": False}
 
         async def limited_receive():

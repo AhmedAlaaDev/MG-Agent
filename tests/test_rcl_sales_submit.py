@@ -18,10 +18,10 @@ from app.main import app
 from paths import PROJECT_ROOT
 from rcl_pdf_builder import build_far137_pdf, make_charge, reference_charges
 
-client = TestClient(app, headers={"Authorization": "Bearer test-user-token"})
+client = TestClient(app, headers={"Authorization": "Ticket a0000000-0000-4000-8000-000000000001"})
 SUBMIT = "/api/rcl-sales/submit"
 REAL = PROJECT_ROOT / "tests" / "test_fixtures" / "rcl" / "real"
-AUTH = {"Authorization": "Bearer test-user-token"}
+AUTH = {"Authorization": "Ticket a0000000-0000-4000-8000-000000000001"}
 
 
 @pytest.fixture(autouse=True)
@@ -183,7 +183,7 @@ def test_a_reconciled_invoice_is_staged_with_its_candidates_and_no_exchange_rate
     assert len(backend) == 1
     call = backend[0]
     assert call["url"] == "https://backend.example/rcl-invoice-imports"
-    assert call["headers"] == {"Authorization": "Bearer test-user-token"}
+    assert call["headers"] == {"Authorization": "Ticket a0000000-0000-4000-8000-000000000001"}
     body = call["json"]
     assert body["fileSha256"] == hashlib.sha256(pdf).hexdigest()
     assert set(body) == {"payload", "fileSha256"}

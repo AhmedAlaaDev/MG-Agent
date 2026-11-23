@@ -20,7 +20,7 @@ from rcl_costs_builder import (
     usd_two_rows,
 )
 
-AUTH = {"Authorization": "Bearer test-user-token"}
+AUTH = {"Authorization": "Ticket a0000000-0000-4000-8000-000000000001"}
 client = TestClient(app, headers=AUTH)
 
 

@@ -235,11 +235,11 @@ async def _run_extraction(uploads: list[UploadFile], review: bool) -> JSONRespon
 def _unverified() -> JSONResponse:
     body = {
         "success": False,
-        "error": {"code": AUTHORIZATION_REQUIRED, "message": "Send a Dynamics Bearer token."},
+        "error": {"code": AUTHORIZATION_REQUIRED, "message": "Send the MG Operation Ticket."},
         "errors": [],
         "warnings": [],
     }
-    return JSONResponse(status_code=401, content=body, headers={"WWW-Authenticate": 'Bearer realm="rcl-sales"'})
+    return JSONResponse(status_code=401, content=body, headers={"WWW-Authenticate": 'Ticket realm="mg-operation"'})
 
 
 def _admission_response(rejected: AdmissionRejected) -> JSONResponse:
@@ -261,7 +261,7 @@ async def _submit(file: UploadFile, authorization: str | None) -> JSONResponse:
     if not authorization or not authorization.strip():
         raise HTTPException(
             status_code=401,
-            detail={"code": AUTHORIZATION_REQUIRED, "message": "Send Ticket or Bearer credentials."},
+            detail={"code": AUTHORIZATION_REQUIRED, "message": "Send the MG Operation Ticket."},
         )
     base_url = (settings.rcl_backend_base_url or "").strip().rstrip("/")
     if not base_url:

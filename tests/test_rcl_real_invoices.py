@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 from app.main import app
 from paths import PROJECT_ROOT
 
-client = TestClient(app, headers={"Authorization": "Bearer test-user-token"})
+client = TestClient(app, headers={"Authorization": "Ticket a0000000-0000-4000-8000-000000000001"})
 REAL = PROJECT_ROOT / "tests" / "test_fixtures" / "rcl" / "real"
 ENDPOINT = "/extract/invoice/rcl-import/parse"
 # The submit alias applies the canonical RCL Sales gates, so its status is the canonical status.
@@ -167,7 +167,7 @@ def test_real_invoice_submission_is_refused_before_any_backend_call(invoice: Rea
     response = client.post(
         "/extract/invoice/rcl-import/submit",
         files={"file": (invoice.file, (REAL / invoice.file).read_bytes(), "application/pdf")},
-        headers={"Authorization": "Bearer test-user-token"},
+        headers={"Authorization": "Ticket a0000000-0000-4000-8000-000000000001"},
     )
     assert response.status_code == 422
     body = response.json()

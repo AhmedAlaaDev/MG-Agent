@@ -15,9 +15,9 @@ from app.core.config import settings
 from app.main import app
 from test_rcl_sales_real_invoices import GOLDEN, REAL
 
-client = TestClient(app, headers={"Authorization": "Bearer test-user-token"})
+client = TestClient(app, headers={"Authorization": "Ticket a0000000-0000-4000-8000-000000000001"})
 SUBMIT = "/api/rcl-sales/submit"
-AUTH = {"Authorization": "Bearer test-user-token"}
+AUTH = {"Authorization": "Ticket a0000000-0000-4000-8000-000000000001"}
 GAP_CODES = {"ROUTE_NOT_REGISTERED", "LOGISTIC_SERVICE_NOT_VERIFIED", "CUSTOMER_INVOICE_HEADER_REQUIRED",
              "OPERATION_PORTS_NOT_WIRED"}
 

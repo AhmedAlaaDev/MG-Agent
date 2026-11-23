@@ -19,7 +19,7 @@ from app.main import app
 from paths import PROJECT_ROOT
 from rcl_pdf_builder import ChargeSpec, build_far137_pdf, make_charge, reference_charges, reference_pdf
 
-client = TestClient(app, headers={"Authorization": "Bearer test-user-token"})
+client = TestClient(app, headers={"Authorization": "Ticket a0000000-0000-4000-8000-000000000001"})
 ENDPOINT = "/extract/invoice/rcl-import/parse"
 FIXTURES = PROJECT_ROOT / "tests" / "test_fixtures"
 SCANNED_PDF = FIXTURES / "saco_three_invoices_2026.pdf"
