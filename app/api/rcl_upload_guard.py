@@ -102,7 +102,7 @@ class RclUploadGuard:
             await _send_json(
                 send,
                 503,
-                "AUTH_UNAVAILABLE",
+                unavailable.code,
                 unavailable.message,
                 {"Retry-After": str(settings.rcl_retry_after_seconds)},
             )

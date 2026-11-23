@@ -55,6 +55,15 @@ class Settings(BaseSettings):
     rcl_user_max_concurrent_requests: int = Field(default=2, alias="RCL_USER_MAX_CONCURRENT_REQUESTS")
     rcl_max_pending_documents: int = Field(default=64, alias="RCL_MAX_PENDING_DOCUMENTS")
     rcl_retry_after_seconds: int = Field(default=5, alias="RCL_RETRY_AFTER_SECONDS")
+    # Caller verification: the Dynamics tenant the delegated token must come from. Required for the RCL routes;
+    # when empty they refuse every request (fail closed). The tenant id is not a secret.
+    dynamics_tenant_id: str = Field(default="", alias="DYNAMICS_TENANT_ID")
+    # How long a verified token is trusted before Dynamics is asked again. A disabled user keeps access for at most
+    # this long. The entry also ends when the token itself expires.
+    rcl_auth_cache_seconds: int = Field(default=60, ge=0, le=900, alias="RCL_AUTH_CACHE_SECONDS")
+    # Browser origins allowed to call the API, comma-separated. Empty means the Dynamics organisation (BASE_URL)
+    # and the extractor host. "*" allows any origin (development only).
+    cors_allowed_origins: str = Field(default="", alias="CORS_ALLOWED_ORIGINS")
 
     # Post-extraction CRM business rules (freight→booking, load type, TEUs, totals).
     custom_business_rules_enabled: bool = Field(

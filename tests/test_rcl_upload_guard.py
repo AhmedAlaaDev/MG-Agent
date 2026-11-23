@@ -195,12 +195,12 @@ def test_a_browser_can_read_the_guard_refusal_because_cors_wraps_it(fresh_admiss
         content=b"x" * 5000,
         headers={
             "content-type": "application/octet-stream",
-            "origin": "https://portal.example",
+            "origin": "https://mgc.crm4.dynamics.com",
             "authorization": "Bearer test-user-token",
         },
     )
     assert response.status_code == 413
-    assert response.headers.get("access-control-allow-origin") == "*"
+    assert response.headers.get("access-control-allow-origin") == "https://mgc.crm4.dynamics.com"
 
 
 def test_through_the_real_app_a_chunked_upload_over_the_limit_is_refused_mid_read(fresh_admission, small_limit):

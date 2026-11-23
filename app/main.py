@@ -1,11 +1,33 @@
 """FastAPI application factory and ASGI app."""
 
+from urllib.parse import urlsplit
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.caller_identity import DataverseCallerMiddleware
 from app.api.rcl_upload_guard import RclUploadGuard
 from app.api.routers import audit, dynamics, extract, health, invoices, rcl_costs, rcl_invoices, rcl_sales, tariffs, ui, vendor_invoices
+from app.application.rcl_caller_auth import resource_url
+from app.core.config import settings
+
+# The extractor host itself. Pages served from it are same-origin, so this only matters for other callers of the host.
+EXTRACTOR_ORIGIN = "https://crmtools.corporate-mg.com"
+
+
+def cors_origins() -> list[str]:
+    """The origins allowed to call this API from a browser.
+
+    CORS_ALLOWED_ORIGINS (comma-separated) replaces the default. "*" allows any origin, for development only.
+    The default is the Dynamics organisation (the BASE_URL origin, where the platform's web resources run) and the
+    extractor host.
+    """
+    configured = [origin.strip().rstrip("/") for origin in settings.cors_allowed_origins.split(",") if origin.strip()]
+    if configured:
+        return configured
+    organisation = urlsplit(resource_url())
+    return [f"{organisation.scheme}://{organisation.netloc}", EXTRACTOR_ORIGIN]
+
 
 app = FastAPI(
     title="Professional PDF + OCR + Excel Bill of Lading Extractor",
@@ -18,14 +40,15 @@ app = FastAPI(
 app.add_middleware(DataverseCallerMiddleware)
 
 # Refuses oversized or over-limit RCL uploads before FastAPI buffers the body. It sits inside CORS, so
-# its refusals (413, 429, 503) also carry the CORS headers a browser needs to read them.
+# its refusals (401, 413, 429, 503) also carry the CORS headers a browser needs to read them.
 app.add_middleware(RclUploadGuard)
 
-# CORS stays outermost and answers preflight requests.
+# CORS stays outermost and answers preflight requests. Credentials are not allowed: the API authenticates with a
+# Bearer header and no cookies, and no caller sends credentials (checked in the frontend sources).
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=cors_origins(),
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )

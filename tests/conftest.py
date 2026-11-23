@@ -45,6 +45,12 @@ class FakeDynamics:
 
 @pytest.fixture(autouse=True)
 def verified_dynamics_callers(monkeypatch):
+    """The stand-in replaces WhoAmI only. The token-claim checks are exercised separately in test_rcl_auth.py with real
+    JWT-shaped tokens, so the endpoint tests here keep their plain test tokens."""
     fake = FakeDynamics()
-    monkeypatch.setattr(rcl_caller_auth, "CALLERS", rcl_caller_auth.CallerVerifier(whoami=fake, resource=lambda: "https://org.test"))
+    monkeypatch.setattr(
+        rcl_caller_auth,
+        "CALLERS",
+        rcl_caller_auth.CallerVerifier(whoami=fake, resource=lambda: "https://org.test", require_dynamics_claims=False),
+    )
     return fake

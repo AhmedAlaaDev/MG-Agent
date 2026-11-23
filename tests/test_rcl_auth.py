@@ -79,7 +79,7 @@ def test_when_dynamics_cannot_be_asked_the_upload_fails_closed_with_503(monkeypa
     def down(resource, token):
         raise CallerUnavailable("Dynamics could not be reached to verify the caller.")
 
-    monkeypatch.setattr(rcl_caller_auth, "CALLERS", CallerVerifier(whoami=down, resource=lambda: "https://org.test"))
+    monkeypatch.setattr(rcl_caller_auth, "CALLERS", CallerVerifier(whoami=down, resource=lambda: "https://org.test", require_dynamics_claims=False))
     response = _post(EXTRACT_PATH, headers={"Authorization": "Bearer test-user-token"}, files=UPLOAD)
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "AUTH_UNAVAILABLE"
@@ -105,11 +105,11 @@ def test_the_verified_user_is_cached_so_each_token_is_checked_once_per_window(ve
 def test_a_cached_token_is_checked_again_after_the_window(monkeypatch, verified_dynamics_callers):
     now = [1000.0]
     verifier = CallerVerifier(
-        whoami=verified_dynamics_callers, resource=lambda: "https://org.test", clock=lambda: now[0]
+        whoami=verified_dynamics_callers, resource=lambda: "https://org.test", clock=lambda: now[0], require_dynamics_claims=False
     )
     monkeypatch.setattr(rcl_caller_auth, "CALLERS", verifier)
     assert verifier.verify("Bearer test-user-token") == USER_ONE
-    now[0] += rcl_caller_auth.CACHE_SECONDS - 1
+    now[0] += settings.rcl_auth_cache_seconds - 1
     verifier.verify("Bearer test-user-token")
     assert verified_dynamics_callers.calls == 1
     now[0] += 2
@@ -119,7 +119,7 @@ def test_a_cached_token_is_checked_again_after_the_window(monkeypatch, verified_
 
 def test_the_cache_is_bounded(monkeypatch, verified_dynamics_callers):
     monkeypatch.setattr(rcl_caller_auth, "CACHE_ENTRIES", 3)
-    verifier = CallerVerifier(whoami=verified_dynamics_callers, resource=lambda: "https://org.test")
+    verifier = CallerVerifier(whoami=verified_dynamics_callers, resource=lambda: "https://org.test", require_dynamics_claims=False)
     for number in range(10):
         verifier.verify(f"Bearer user-{number}-token")
     assert len(verifier._cache) == 3
@@ -179,26 +179,26 @@ def test_a_browser_preflight_for_an_authorized_upload_is_answered_with_the_heade
     response = client.options(
         EXTRACT_PATH,
         headers={
-            "Origin": "https://portal.example",
+            "Origin": "https://mgc.crm4.dynamics.com",
             "Access-Control-Request-Method": "POST",
             "Access-Control-Request-Headers": "authorization,content-type",
         },
     )
     assert response.status_code == 200
-    # With credentials allowed, CORS echoes the requesting origin rather than "*".
-    assert response.headers["access-control-allow-origin"] == "https://portal.example"
-    assert response.headers["access-control-allow-credentials"] == "true"
+    # The origin is on the allowlist, so CORS echoes it. Credentials are not allowed.
+    assert response.headers["access-control-allow-origin"] == "https://mgc.crm4.dynamics.com"
+    assert "access-control-allow-credentials" not in response.headers
     assert "authorization" in response.headers["access-control-allow-headers"].lower()
 
 
 def test_a_browser_can_read_the_401_refusal():
     response = _post(
         EXTRACT_PATH,
-        headers={"Authorization": "", "Origin": "https://portal.example"},
+        headers={"Authorization": "", "Origin": "https://mgc.crm4.dynamics.com"},
         files=UPLOAD,
     )
     assert response.status_code == 401
-    assert response.headers["access-control-allow-origin"] == "*"
+    assert response.headers["access-control-allow-origin"] == "https://mgc.crm4.dynamics.com"
 
 
 # --- the Dynamics call itself ---------------------------------------------------------------------------------------
