@@ -18,6 +18,7 @@ import asyncio
 import json
 import os
 import time
+import zlib
 
 import httpx
 
@@ -35,7 +36,7 @@ def percentile(values: list[float], p: float) -> float:
 
 
 async def post(client, base, parts, user):
-    headers = {"Authorization": f"Ticket {user}"}
+    headers = {"Authorization": f"Bearer user-{zlib.crc32(user.encode()) % 100000}-token"}
     return await client.post(base + ENDPOINT, files=parts, headers=headers, timeout=600)
 
 
