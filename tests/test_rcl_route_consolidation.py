@@ -17,7 +17,7 @@ from paths import PROJECT_ROOT
 from rcl_pdf_builder import build_far137_pdf, make_charge
 from test_rcl_sales_real_invoices import GOLDEN, REAL
 
-client = TestClient(app)
+client = TestClient(app, headers={"Authorization": "Bearer test-user-token"})
 CANONICAL_EXTRACT = "/api/rcl-sales/extract"
 CANONICAL_SUBMIT = "/api/rcl-sales/submit"
 LEGACY_PARSE = "/extract/invoice/rcl-import/parse"
@@ -88,7 +88,7 @@ def test_the_legacy_operations_are_hidden_from_openapi_but_still_answer_over_htt
     assert LEGACY_SUBMIT not in paths
     # Hidden does not mean removed: the legacy paths still answer.
     assert _post(LEGACY_PARSE, "x.txt", b"text").status_code == 400
-    assert client.post(LEGACY_SUBMIT, files={"file": ("x.pdf", b"%PDF-1.4", "application/pdf")}).status_code == 401
+    assert client.post(LEGACY_SUBMIT, files={"file": ("x.pdf", b"%PDF-1.4", "application/pdf")}, headers={"Authorization": ""}).status_code == 401
 
 
 def test_the_unrelated_operations_are_still_visible_in_openapi():
@@ -160,7 +160,7 @@ def test_both_submit_routes_give_the_same_decision_for_every_real_invoice(monkey
         raise AssertionError("no outbound call is allowed while a known backend gap applies")
 
     monkeypatch.setattr(rcl_invoices.requests, "post", refuse)
-    headers = {"Authorization": "Ticket test-ticket"}
+    headers = {"Authorization": "Bearer test-user-token"}
     canonical = _post(CANONICAL_SUBMIT, golden.file, _real(golden.file), headers=headers)
     legacy = _post(LEGACY_SUBMIT, golden.file, _real(golden.file), headers=headers)
     assert canonical.status_code == legacy.status_code == 422
@@ -174,7 +174,7 @@ def test_a_legacy_submit_of_a_mismatch_is_refused_by_the_financial_gate(monkeypa
     data = build_far137_pdf(
         [make_charge(1, "30490", "LIFT OFF CHARGE", size_type="20 GP")], totals={"total_vat": "99.00"}
     )
-    response = _post(LEGACY_SUBMIT, "x.pdf", data, headers={"Authorization": "Ticket t"})
+    response = _post(LEGACY_SUBMIT, "x.pdf", data, headers={"Authorization": "Bearer test-user-token"})
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "FINANCIAL_RECONCILIATION_FAILED"
 
@@ -199,7 +199,7 @@ def test_the_legacy_submit_no_longer_forwards_the_exchange_rate_or_uses_the_exch
     monkeypatch.setattr(rcl_invoices.requests, "post", record)
     pdf = build_far137_pdf([make_charge(1, "30490", "LIFT OFF CHARGE", size_type="20 GP", rate="250.00")],
                            totals={"total_vat": "35.00", "total_amount": "285.00", "total_payable": "285.00"})
-    response = _post(LEGACY_SUBMIT, "x.pdf", pdf, headers={"Authorization": "Ticket t"})
+    response = _post(LEGACY_SUBMIT, "x.pdf", pdf, headers={"Authorization": "Bearer test-user-token"})
     assert response.status_code == 201
     assert len(sent) == 1
     assert "exchangeRate" not in str(sent[0])

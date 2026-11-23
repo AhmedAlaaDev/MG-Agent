@@ -15,7 +15,7 @@ from app.main import app
 from paths import PROJECT_ROOT
 from rcl_pdf_builder import build_far137_pdf, make_charge, reference_charges
 
-client = TestClient(app)
+client = TestClient(app, headers={"Authorization": "Bearer test-user-token"})
 EXTRACT = "/api/rcl-sales/extract"
 LEGACY_PARSE = "/extract/invoice/rcl-import/parse"
 FIXTURES = PROJECT_ROOT / "tests" / "test_fixtures"

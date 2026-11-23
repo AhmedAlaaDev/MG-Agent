@@ -23,8 +23,7 @@ from fastapi.responses import JSONResponse
 
 from app.api.rcl_upload_guard import TICKET_SCOPE_KEY
 from app.api.routers.rcl_invoices import forward_stage_request
-from app.application import rcl_admission
-from app.application.rcl_admission import AdmissionRejected, caller_key
+from app.application.rcl_admission import AdmissionRejected
 from app.application.rcl_invoice_contract import build_failure_envelope, build_submission_rejection
 from app.application.rcl_nestjs_contract import backend_gaps, build_stage_request
 from app.application.rcl_sales import build_rcl_sales_extraction
@@ -209,13 +208,38 @@ def _batch_body(uploads: list[UploadFile], outcomes: list[tuple[int, dict]]) -> 
     }
 
 
+def _request_width() -> int:
+    """Documents one request may have in the parse pool at once. Bounded by the worker count."""
+    return max(1, settings.rcl_extract_workers)
+
+
 async def _run_extraction(uploads: list[UploadFile], review: bool) -> JSONResponse:
     slots = await _read_documents(uploads)
-    outcomes = await asyncio.gather(*(_outcome(data, rejection, review) for data, rejection in slots))
+    # At most _request_width() documents of this request are in the pool at once. A large batch therefore cannot
+    # queue ahead of every other request, and the document budget reserved for it stays small.
+    gate = asyncio.Semaphore(_request_width())
+
+    async def one(data: bytes | None, rejection: _Rejected | None) -> tuple[int, dict]:
+        if rejection is not None:
+            return rejection.status, rejection.body
+        async with gate:
+            return await _outcome(data, None, review)
+
+    outcomes = await asyncio.gather(*(one(data, rejection) for data, rejection in slots))
     if len(uploads) == 1:
         status, body = outcomes[0]
         return JSONResponse(status_code=status, content=body)
     return JSONResponse(status_code=200, content=_batch_body(uploads, outcomes))
+
+
+def _unverified() -> JSONResponse:
+    body = {
+        "success": False,
+        "error": {"code": AUTHORIZATION_REQUIRED, "message": "Send a Dynamics Bearer token."},
+        "errors": [],
+        "warnings": [],
+    }
+    return JSONResponse(status_code=401, content=body, headers={"WWW-Authenticate": 'Bearer realm="rcl-sales"'})
 
 
 def _admission_response(rejected: AdmissionRejected) -> JSONResponse:
@@ -293,7 +317,6 @@ async def extract_rcl_sales(
         False,
         description="true: when an invoice is read but does not validate, return it for review only (200, reviewMode).",
     ),
-    authorization: str | None = Header(default=None),
 ) -> JSONResponse:
     uploads = list(file)
     if len(uploads) > settings.rcl_batch_max_files:
@@ -303,22 +326,18 @@ async def extract_rcl_sales(
             f"A request may contain at most {settings.rcl_batch_max_files} PDFs.",
         )
         return JSONResponse(status_code=rejected.status, content=rejected.body)
-    # The upload guard takes the request ticket before the body is read. Without it, take one here.
+    # The upload guard verifies the caller and takes the ticket before the body is read. Without a ticket the
+    # request is not verified, so it is refused.
     ticket = request.scope.get(TICKET_SCOPE_KEY)
-    owns_ticket = ticket is None
+    if ticket is None:
+        return _unverified()
     try:
-        if owns_ticket:
-            key = caller_key(authorization, request.client.host if request.client else None)
-            ticket = rcl_admission.ADMISSION.begin(key)
-        ticket.reserve_documents(len(uploads))
+        ticket.reserve_documents(min(len(uploads), _request_width()))
         return await _run_extraction(uploads, review)
     except AdmissionRejected as rejected:
         return _admission_response(rejected)
     except _Rejected as rejected:
         return JSONResponse(status_code=rejected.status, content=rejected.body)
-    finally:
-        if owns_ticket and ticket is not None:
-            ticket.close()
 
 
 @router.post(

@@ -10,12 +10,12 @@ import requests
 from fastapi.testclient import TestClient
 
 from app.application import rcl_admission
-from app.application.rcl_admission import Admission, caller_key
+from app.application.rcl_admission import Admission, user_key
 from app.core.config import settings
 from app.main import app
 from test_rcl_sales_real_invoices import GOLDEN, REAL
 
-client = TestClient(app)
+client = TestClient(app, headers={"Authorization": "Bearer test-user-token"})
 EXTRACT = "/api/rcl-sales/extract"
 REAL_NAMES = [golden.file for golden in GOLDEN]
 
@@ -136,7 +136,7 @@ def test_order_is_kept_under_concurrent_batches(no_outbound):
     def send(index: int):
         ordered = names[index:] + names[:index]
         parts = [_part(name, _real(name)) for name in ordered]
-        response = _post(parts, headers={"Authorization": f"Ticket caller-{index}"})
+        response = _post(parts, headers={"Authorization": f"Bearer user-{index}-token"})
         return ordered, response
 
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -176,10 +176,10 @@ def test_a_caller_over_its_own_limit_gets_429_with_retry_after(monkeypatch, no_o
     admission = Admission(max_requests=8, max_user_requests=1, max_documents=64, retry_after_seconds=7)
     monkeypatch.setattr(rcl_admission, "ADMISSION", admission)
     name = REAL_NAMES[0]
-    held = admission.begin(caller_key("Ticket alice", "testclient"))
+    held = admission.begin(user_key("aaaaaaaa-0000-4000-8000-00000000000a"))
     try:
-        refused = _post([_part(name, _real(name))], headers={"Authorization": "Ticket alice"})
-        other = _post([_part(name, _real(name))], headers={"Authorization": "Ticket bob"})
+        refused = _post([_part(name, _real(name))], headers={"Authorization": "Bearer user-a-token"})
+        other = _post([_part(name, _real(name))], headers={"Authorization": "Bearer user-b-token"})
     finally:
         held.close()
     assert refused.status_code == 429
@@ -192,9 +192,9 @@ def test_the_service_at_its_global_limit_gets_503_with_retry_after(monkeypatch, 
     admission = Admission(max_requests=1, max_user_requests=5, max_documents=64, retry_after_seconds=3)
     monkeypatch.setattr(rcl_admission, "ADMISSION", admission)
     name = REAL_NAMES[0]
-    held = admission.begin(caller_key("Ticket carol", "testclient"))
+    held = admission.begin(user_key("bbbbbbbb-0000-4000-8000-00000000000b"))
     try:
-        busy = _post([_part(name, _real(name))], headers={"Authorization": "Ticket dave"})
+        busy = _post([_part(name, _real(name))], headers={"Authorization": "Bearer user-a-token"})
     finally:
         held.close()
     assert busy.status_code == 503

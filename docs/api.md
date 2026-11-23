@@ -201,6 +201,8 @@ The RCL Sales workflow reads one FAR137 INVOICE REPORT V.1.2 PDF (import or expo
 - `POST /api/rcl-sales/extract`: extract only. Nothing is written or forwarded. Accepts one or more PDFs (see below).
 - `POST /api/rcl-sales/submit`: extract, then forward to the staging backend only when `financialReconciliation.status` is `RECONCILED`. Otherwise it returns 422 before any outbound call, with the same body shape as the legacy submit.
 
+**Authentication.** Every RCL upload route requires a Dynamics 365 delegated Bearer token: `/api/rcl-sales/extract`, `/api/rcl-sales/submit`, and the hidden legacy aliases `/extract/invoice/rcl-import/parse` and `/extract/invoice/rcl-import/submit`. FastAPI asks Dynamics `WhoAmI` who the token belongs to, before the body is read. No token, a `Ticket` or other scheme, or a token Dynamics rejects gets 401 with `WWW-Authenticate: Bearer`. Dynamics being unreachable, or answering with anything but 200/401/403, gets 503 `AUTH_UNAVAILABLE` (fail closed). A verified token is cached by hash for 5 minutes. Refusals carry the CORS headers, so a browser can read them.
+
 **The printed Exch. Rate is never used.** It is not read for any amount, not used in reconciliation or eligibility, and not written to any candidate or to the backend payload. A changed or garbled Exch. Rate cell cannot change the candidates or the decision. No response contains an `exchangeRate` field.
 
 Every amount is printed exactly as it appears. Amounts in different currencies are never compared or converted. A printed total that can only be checked by converting (for example an EGP VAT total against USD line VAT) is `NOT_COMPARABLE_CURRENCY`, which blocks submission but is not reported as a mismatch.
@@ -264,9 +266,7 @@ Send the multipart field `file` once per PDF. With one file, the response is exa
 
 Per-file size (`MAX_PDF_BYTES`, 10 MB) and page count (the FAR137 template check) are unchanged.
 
-Admission control refuses at once and never queues. It runs before the body is read: an upload that is over its caller's limit, or that the process cannot take, is refused without being buffered. A caller is identified by a SHA-256 hash of the `Authorization` header, so the credential itself is not stored or logged. A request without that header is keyed by client address. The document budget (`RCL_MAX_PENDING_DOCUMENTS`) is checked once the upload has been parsed.
-
-Identity: FastAPI does not verify Ticket or Bearer tokens, and calling the backend on every extraction is not allowed. The per-caller limit therefore counts tokens, not verified users. A caller who holds several valid tokens gets one slot per token. The global limits still hold.
+Admission control refuses at once and never queues. It runs before the body is read: an upload that is over its caller's limit, or that the process cannot take, is refused without being buffered. Per-caller limits are keyed by the verified Dynamics user id, so several tokens of one user share one slot. The global limits apply to all callers. The document budget (`RCL_MAX_PENDING_DOCUMENTS`) is checked once the upload has been parsed.
 
 Size: a request whose body is over `RCL_BATCH_MAX_TOTAL_BYTES + RCL_REQUEST_OVERHEAD_BYTES` is refused with 413 before any byte is read (when `Content-Length` declares it), or at the first byte past that limit (when the length is not declared). Memory: `RCL_MAX_CONCURRENT_REQUESTS` requests may each hold up to `RCL_BATCH_MAX_TOTAL_BYTES` of PDF bytes in memory at once (8 × 25 MB = 200 MB with the defaults). Measured server-plus-worker memory stayed between 395 and 431 MB across every run below.
 
@@ -303,7 +303,7 @@ Small uploads during large batches: a one-file probe took 26 ms at p50 (95th per
 
 Safe limits from these measurements (this machine, default settings): about 4 to 8 concurrent callers, with batches of up to 8 files, sustain roughly 300 to 490 files/s with p95 under 100 ms. At 16 callers the service still refuses rather than failing, but the admitted requests take about 200 ms at p95. At 500 simultaneous connections, the refusals are correct and no request fails, but admitted requests take 4 to 21 s. Do not expose this path to hundreds of interactive users on one 4-core instance.
 
-Limitations: one process; counters are in memory; the 500-connection latency includes the client's CPU use on the same machine, and that was not separated from server time; a small request can be refused while large batches hold the document budget; per-caller limits count tokens, not verified users.
+Limitations: one process; counters are in memory; the 500-connection latency includes the client's CPU use on the same machine, and that was not separated from server time; a small request can be refused while large batches hold the document budget; a revoked Dynamics token keeps working for up to 5 minutes because of the verification cache.
 
 ## Audit and UI
 

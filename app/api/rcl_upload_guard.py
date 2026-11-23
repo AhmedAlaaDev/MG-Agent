@@ -1,29 +1,38 @@
-"""ASGI guard for POST /api/rcl-sales/extract.
+"""ASGI guard for the RCL upload routes.
 
-It runs before FastAPI parses the multipart body, so a request that is too large or over its caller's limit
-is refused without being buffered:
+It runs before FastAPI parses the multipart body. For each protected POST, in this order, before any byte of the
+body is read:
 
-- Content-Length above the request limit: 413 FILE_TOO_LARGE. No body byte is read.
-- No Content-Length: the bytes are counted as they arrive, and the request is refused at the first byte
-  past the limit.
-- Per-caller and global request admission run before any body byte is read: 429 or 503 with Retry-After.
+1. Size: a Content-Length above the request limit is refused with 413 FILE_TOO_LARGE. Without a declared
+   length, the bytes are counted as they arrive and the request is refused at the first byte past the limit.
+2. Identity: the caller must send a Dynamics Bearer token that Dynamics verifies (401 if not, 503 if Dynamics
+   cannot be asked). See app/application/rcl_caller_auth.py.
+3. Admission: per-user and global request limits, keyed by the verified user id. 429 or 503 with Retry-After.
 
-The admission ticket is put in the ASGI scope for the route to reserve documents against, and it is closed
-when the request ends, including when it is refused, fails or is cancelled. Other paths pass through unchanged.
+The admission ticket is put in the ASGI scope for the route to reserve documents against, and it is closed when
+the request ends, including when it is refused, fails or is cancelled. Other paths pass through unchanged.
+The guard sits inside CORS (see app/main.py), so every refusal carries the CORS headers a browser needs.
 """
 
 from __future__ import annotations
 
 import json
 
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 
-from app.application import rcl_admission
-from app.application.rcl_admission import AdmissionRejected, caller_key
+from app.application import rcl_admission, rcl_caller_auth
+from app.application.rcl_admission import AdmissionRejected, user_key
+from app.application.rcl_caller_auth import CallerRejected, CallerUnavailable
 from app.core.config import settings
 
 EXTRACT_PATH = "/api/rcl-sales/extract"
+SUBMIT_PATH = "/api/rcl-sales/submit"
+LEGACY_PARSE_PATH = "/extract/invoice/rcl-import/parse"
+LEGACY_SUBMIT_PATH = "/extract/invoice/rcl-import/submit"
+PROTECTED_PATHS = frozenset({EXTRACT_PATH, SUBMIT_PATH, LEGACY_PARSE_PATH, LEGACY_SUBMIT_PATH})
 TICKET_SCOPE_KEY = "rcl.admission_ticket"
+CALLER_SCOPE_KEY = "rcl.user_id"
 
 
 class _BodyTooLarge(Exception):
@@ -34,9 +43,14 @@ def request_limit_bytes() -> int:
     return settings.rcl_batch_max_total_bytes + settings.rcl_request_overhead_bytes
 
 
-async def _send_json(send, status: int, code: str, message: str, headers: dict[str, str] | None = None) -> None:
+async def _send_json(
+    send, status: int, code: str, message: str, headers: dict[str, str] | None = None
+) -> None:
+    # Both shapes: "error" for the extraction envelope, and "detail" for the submit contract that existing RCL
+    # clients already read (FastAPI's HTTPException shape).
+    detail = {"code": code, "message": message}
     body = json.dumps(
-        {"success": False, "error": {"code": code, "message": message}, "errors": [], "warnings": []}
+        {"success": False, "error": detail, "detail": detail, "errors": [], "warnings": []}
     ).encode("utf-8")
     response_headers = [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]
     for name, value in (headers or {}).items():
@@ -61,7 +75,7 @@ class RclUploadGuard:
         rcl_admission.warn_if_several_processes()
 
     async def __call__(self, scope, receive, send) -> None:
-        if scope["type"] != "http" or scope["method"] != "POST" or scope["path"] != EXTRACT_PATH:
+        if scope["type"] != "http" or scope["method"] != "POST" or scope["path"] not in PROTECTED_PATHS:
             await self.app(scope, receive, send)
             return
 
@@ -72,11 +86,29 @@ class RclUploadGuard:
             await _send_too_large(send)
             return
 
-        client = scope.get("client")
         try:
-            ticket = rcl_admission.ADMISSION.begin(
-                caller_key(headers.get("authorization"), client[0] if client else None)
+            user_id = await run_in_threadpool(rcl_caller_auth.CALLERS.verify, headers.get("authorization"))
+        except CallerRejected as rejected:
+            await _send_json(
+                send,
+                401,
+                rejected.code,
+                rejected.message,
+                {"WWW-Authenticate": 'Bearer realm="rcl-sales"'},
             )
+            return
+        except CallerUnavailable as unavailable:
+            await _send_json(
+                send,
+                503,
+                "AUTH_UNAVAILABLE",
+                unavailable.message,
+                {"Retry-After": str(settings.rcl_retry_after_seconds)},
+            )
+            return
+
+        try:
+            ticket = rcl_admission.ADMISSION.begin(user_key(user_id))
         except AdmissionRejected as rejected:
             await _send_json(
                 send,
@@ -88,6 +120,7 @@ class RclUploadGuard:
             return
 
         scope[TICKET_SCOPE_KEY] = ticket
+        scope[CALLER_SCOPE_KEY] = user_id
         state = {"received": 0, "too_large": False, "started": False}
 
         async def limited_receive():

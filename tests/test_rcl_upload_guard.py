@@ -1,4 +1,4 @@
-"""Upload guard and admission: refusal before buffering, ticket lifetime, and concurrency invariants."""
+"""Upload guard and admission: size before buffering, verified caller, ticket lifetime, concurrency invariants."""
 
 import asyncio
 import json
@@ -8,10 +8,13 @@ import pytest
 
 from app.api.rcl_upload_guard import EXTRACT_PATH, RclUploadGuard
 from app.application import rcl_admission
-from app.application.rcl_admission import Admission, AdmissionRejected, caller_key
+from app.application.rcl_admission import Admission, AdmissionRejected, user_key
 from app.core.config import settings
 
 ZERO = {"activeRequests": 0, "activeDocuments": 0, "activeCallers": 0}
+USER_A = "aaaaaaaa-0000-4000-8000-00000000000a"
+USER_B = "bbbbbbbb-0000-4000-8000-00000000000b"
+BEARER = ("authorization", "Bearer test-user-token")
 
 
 class Recorder:
@@ -38,7 +41,9 @@ async def reading_app(scope, receive, send):
     await send({"type": "http.response.body", "body": b"ok"})
 
 
-def scope_for(headers=(), path=EXTRACT_PATH, method="POST"):
+def scope_for(headers=None, path=EXTRACT_PATH, method="POST"):
+    if headers is None:
+        headers = [BEARER]
     return {
         "type": "http",
         "method": method,
@@ -83,7 +88,7 @@ def test_a_declared_length_over_the_limit_is_refused_before_any_body_is_read(fre
         reached.append(True)
 
     recorder = Recorder([b"x"])
-    sent = run(app, scope_for([("content-length", "5000")]), recorder)
+    sent = run(app, scope_for([("content-length", "5000"), BEARER]), recorder)
     assert sent[0]["status"] == 413
     assert body_of(sent)["error"]["code"] == "FILE_TOO_LARGE"
     assert recorder.calls == 0
@@ -130,10 +135,10 @@ def test_a_request_under_the_limit_passes_through_and_its_ticket_is_released(fre
     assert fresh_admission.snapshot() == ZERO
 
 
-def test_a_caller_over_its_limit_is_refused_before_the_body_is_read(monkeypatch):
+def test_a_verified_user_over_its_limit_is_refused_before_the_body_is_read(monkeypatch):
     admission = Admission(max_requests=8, max_user_requests=1, max_documents=64, retry_after_seconds=7)
     monkeypatch.setattr(rcl_admission, "ADMISSION", admission)
-    held = admission.begin(caller_key("Ticket alice", "203.0.113.7"))
+    held = admission.begin(user_key(USER_A))
     try:
         reached = []
 
@@ -141,7 +146,7 @@ def test_a_caller_over_its_limit_is_refused_before_the_body_is_read(monkeypatch)
             reached.append(True)
 
         recorder = Recorder([b"x"])
-        sent = run(app, scope_for([("authorization", "Ticket alice")]), recorder)
+        sent = run(app, scope_for([("authorization", "Bearer user-a-token")]), recorder)
         assert sent[0]["status"] == 429
         assert body_of(sent)["error"]["code"] == "USER_CONCURRENCY_LIMIT"
         assert dict(sent[0]["headers"])[b"retry-after"] == b"7"
@@ -154,10 +159,10 @@ def test_a_caller_over_its_limit_is_refused_before_the_body_is_read(monkeypatch)
 def test_the_process_over_its_global_limit_is_refused_before_the_body_is_read(monkeypatch):
     admission = Admission(max_requests=1, max_user_requests=5, max_documents=64, retry_after_seconds=3)
     monkeypatch.setattr(rcl_admission, "ADMISSION", admission)
-    held = admission.begin(caller_key("Ticket carol", None))
+    held = admission.begin(user_key(USER_B))
     try:
         recorder = Recorder([b"x"])
-        sent = run(reading_app, scope_for([("authorization", "Ticket dave")]), recorder)
+        sent = run(reading_app, scope_for([("authorization", "Bearer user-a-token")]), recorder)
         assert sent[0]["status"] == 503
         assert body_of(sent)["error"]["code"] == "SERVICE_BUSY"
         assert recorder.calls == 0
@@ -171,7 +176,9 @@ def test_through_the_real_app_an_oversized_declared_upload_is_refused_with_413(f
     from app.main import app
 
     response = TestClient(app).post(
-        EXTRACT_PATH, content=b"x" * 5000, headers={"content-type": "application/octet-stream"}
+        EXTRACT_PATH,
+        content=b"x" * 5000,
+        headers={"content-type": "application/octet-stream", "authorization": "Bearer test-user-token"},
     )
     assert response.status_code == 413
     assert response.json()["error"]["code"] == "FILE_TOO_LARGE"
@@ -186,7 +193,11 @@ def test_a_browser_can_read_the_guard_refusal_because_cors_wraps_it(fresh_admiss
     response = TestClient(app).post(
         EXTRACT_PATH,
         content=b"x" * 5000,
-        headers={"content-type": "application/octet-stream", "origin": "https://portal.example"},
+        headers={
+            "content-type": "application/octet-stream",
+            "origin": "https://portal.example",
+            "authorization": "Bearer test-user-token",
+        },
     )
     assert response.status_code == 413
     assert response.headers.get("access-control-allow-origin") == "*"
@@ -211,30 +222,33 @@ def test_through_the_real_app_a_chunked_upload_over_the_limit_is_refused_mid_rea
         yield f"\r\n--{boundary}--\r\n".encode()
 
     response = TestClient(app).post(
-        EXTRACT_PATH, content=chunks(), headers={"content-type": f"multipart/form-data; boundary={boundary}"}
+        EXTRACT_PATH,
+        content=chunks(),
+        headers={
+            "content-type": f"multipart/form-data; boundary={boundary}",
+            "authorization": "Bearer test-user-token",
+        },
     )
     assert response.status_code == 413
     assert response.json()["error"]["code"] == "FILE_TOO_LARGE"
     assert fresh_admission.snapshot() == ZERO
 
 
-def test_other_paths_are_not_touched(fresh_admission, small_limit):
+def test_paths_outside_the_rcl_routes_are_not_touched(fresh_admission, small_limit):
     recorder = Recorder([b"a" * 5000])
-    sent = run(reading_app, scope_for(path="/api/rcl-sales/submit"), recorder)
-    assert sent[0]["status"] == 200  # no size guard on other paths
+    sent = run(reading_app, scope_for(headers=[], path="/extract/pdf"), recorder)
+    assert sent[0]["status"] == 200  # no size guard and no caller check on other paths
     assert fresh_admission.snapshot() == ZERO
 
 
-def test_the_authorization_value_is_hashed_and_never_stored_as_given():
-    key = caller_key("Ticket alice-secret", "203.0.113.7")
-    assert "alice-secret" not in key
-    assert key == caller_key("  Ticket alice-secret  ", "198.51.100.1")  # same token, any address
-    assert caller_key(None, "203.0.113.7") == "client:203.0.113.7"
+def test_the_admission_key_is_the_verified_user_not_the_token():
+    assert user_key(USER_A) == "user:" + USER_A
+    assert user_key(USER_A.upper()) == user_key(USER_A)  # case does not split one user into two buckets
 
 
 def test_a_ticket_releases_once_and_refuses_documents_after_close():
     admission = Admission(max_requests=2, max_user_requests=2, max_documents=5, retry_after_seconds=1)
-    ticket = admission.begin("auth:x")
+    ticket = admission.begin("user:x")
     ticket.reserve_documents(3)
     ticket.close()
     ticket.close()
@@ -245,8 +259,8 @@ def test_a_ticket_releases_once_and_refuses_documents_after_close():
 
 def test_a_document_budget_is_enforced_per_reservation():
     admission = Admission(max_requests=8, max_user_requests=8, max_documents=5, retry_after_seconds=1)
-    first = admission.begin("auth:a")
-    second = admission.begin("auth:b")
+    first = admission.begin("user:a")
+    second = admission.begin("user:b")
     first.reserve_documents(4)
     with pytest.raises(AdmissionRejected) as refused:
         second.reserve_documents(2)
@@ -265,7 +279,7 @@ def test_concurrent_callers_never_exceed_the_limits_and_all_counters_return_to_z
         admitted = 0
         for _ in range(200):
             try:
-                ticket = admission.begin(f"auth:user{index % 5}")
+                ticket = admission.begin(f"user:{index % 5}")
             except AdmissionRejected:
                 continue
             try:

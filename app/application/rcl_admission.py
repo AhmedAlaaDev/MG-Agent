@@ -7,15 +7,12 @@ over its own limit) or 503 (the process is over its global limit), both with Ret
 Counters are in memory and belong to one process. Run one uvicorn process per instance, as the Dockerfile
 does; each extra process would add its own limits.
 
-Callers are keyed by a SHA-256 hash of the Authorization header, so the credential is never stored or
-logged. A request without that header is keyed by client address. FastAPI cannot verify a Ticket or Bearer
-token, so the key identifies a token, not a verified user: a caller with several valid tokens gets one slot
-per token. The global limits hold regardless.
+Callers are keyed by their verified Dynamics user id (see app/application/rcl_caller_auth.py). Requests are
+refused before this point unless the caller is verified, so no key is derived from an unverified value.
 """
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import os
 import threading
@@ -34,12 +31,9 @@ class AdmissionRejected(Exception):
         self.retry_after = retry_after
 
 
-def caller_key(authorization: str | None, client_host: str | None) -> str:
-    """A stable, non-reversible key for one caller. The credential is hashed; it is not stored as given."""
-    token = (authorization or "").strip()
-    if token:
-        return "auth:" + hashlib.sha256(token.encode("utf-8")).hexdigest()
-    return "client:" + (client_host or "unknown")
+def user_key(user_id: str) -> str:
+    """The admission key of a verified Dynamics user. Several tokens of one user share one key."""
+    return "user:" + user_id.lower()
 
 
 class Ticket:

@@ -24,7 +24,7 @@ from app.main import app
 from paths import PROJECT_ROOT
 from rcl_pdf_builder import build_far137_pdf, make_charge
 
-client = TestClient(app)
+client = TestClient(app, headers={"Authorization": "Bearer test-user-token"})
 RCL_PDF = PROJECT_ROOT / "tests" / "test_fixtures" / "rcl" / "rcl_import_invoice_far137.pdf"
 OTHER_NATIVE_PDF = PROJECT_ROOT / "tests" / "test_fixtures" / "cosco_6508637890.pdf"
 SCANNED_PDF = PROJECT_ROOT / "tests" / "test_fixtures" / "saco_three_invoices_2026.pdf"
@@ -317,8 +317,8 @@ class _FakeBackendResponse:
         return self._body
 
 
-def _submit(auth: str | None = "Ticket test-ticket", data: bytes | None = None):
-    headers = {"Authorization": auth} if auth is not None else {}
+def _submit(auth: str | None = "Bearer test-user-token", data: bytes | None = None):
+    headers = {"Authorization": auth} if auth is not None else {"Authorization": ""}
     return client.post(
         "/extract/invoice/rcl-import/submit",
         files={"file": ("RCL Import invoice.pdf", data or RCL_PDF.read_bytes(), "application/pdf")},
@@ -351,12 +351,12 @@ def test_submit_forwards_payload_hash_and_credentials_unchanged(monkeypatch):
     monkeypatch.setattr(rcl_router.requests, "post", fake_post)
     data = RCL_PDF.read_bytes()
 
-    response = _submit(auth="Bearer abc.def", data=data)
+    response = _submit(auth="Bearer test-user-token", data=data)
 
     assert response.status_code == 201
     assert response.json() == {"stagingStatus": "STAGED"}
     assert captured["url"] == "https://backend.example/rcl-invoice-imports"
-    assert captured["headers"] == {"Authorization": "Bearer abc.def"}
+    assert captured["headers"] == {"Authorization": "Bearer test-user-token"}
     assert captured["json"]["fileSha256"] == hashlib.sha256(data).hexdigest()
     assert captured["json"]["payload"]["invoiceNumber"] == "ISOKA2025009268"
     assert captured["timeout"] == rcl_router.BACKEND_TIMEOUT_SECONDS
