@@ -30,7 +30,8 @@ EXTRACT_PATH = "/api/rcl-sales/extract"
 SUBMIT_PATH = "/api/rcl-sales/submit"
 LEGACY_PARSE_PATH = "/extract/invoice/rcl-import/parse"
 LEGACY_SUBMIT_PATH = "/extract/invoice/rcl-import/submit"
-PROTECTED_PATHS = frozenset({EXTRACT_PATH, SUBMIT_PATH, LEGACY_PARSE_PATH, LEGACY_SUBMIT_PATH})
+COSTS_EXTRACT_PATH = "/api/rcl-costs/extract"
+PROTECTED_PATHS = frozenset({EXTRACT_PATH, SUBMIT_PATH, LEGACY_PARSE_PATH, LEGACY_SUBMIT_PATH, COSTS_EXTRACT_PATH})
 TICKET_SCOPE_KEY = "rcl.admission_ticket"
 CALLER_SCOPE_KEY = "rcl.user_id"
 

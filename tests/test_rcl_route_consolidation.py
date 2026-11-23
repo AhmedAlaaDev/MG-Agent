@@ -65,10 +65,20 @@ def test_unrelated_invoice_routes_remain_registered():
 
 def test_openapi_shows_exactly_the_two_canonical_rcl_sales_operations():
     paths = _schema()["paths"]
-    rcl_visible = {p for p in paths if "rcl" in p.lower()}
-    assert rcl_visible == {CANONICAL_EXTRACT, CANONICAL_SUBMIT}
+    sales_visible = {p for p in paths if p.startswith("/api/rcl-sales")}
+    assert sales_visible == {CANONICAL_EXTRACT, CANONICAL_SUBMIT}
     assert list(paths[CANONICAL_EXTRACT]) == ["post"]
     assert list(paths[CANONICAL_SUBMIT]) == ["post"]
+
+
+def test_rcl_costs_is_its_own_swagger_section_with_one_operation():
+    paths = _schema()["paths"]
+    costs_visible = {p for p in paths if p.startswith("/api/rcl-costs")}
+    assert costs_visible == {"/api/rcl-costs/extract"}
+    assert paths["/api/rcl-costs/extract"]["post"]["tags"] == ["RCL Costs"]
+    # No other RCL route is visible: the legacy aliases stay hidden.
+    other_rcl = {p for p in paths if "rcl" in p.lower()} - {p for p in paths if p.startswith("/api/rcl-sales")} - costs_visible
+    assert other_rcl == set()
 
 
 def test_the_canonical_operations_carry_the_required_names_and_descriptions():

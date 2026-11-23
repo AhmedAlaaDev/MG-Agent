@@ -305,6 +305,24 @@ Safe limits from these measurements (this machine, default settings): about 4 to
 
 Limitations: one process; counters are in memory; the 500-connection latency includes the client's CPU use on the same machine, and that was not separated from server time; a small request can be refused while large batches hold the document budget; a revoked Dynamics token keeps working for up to 5 minutes because of the verification cache.
 
+## RCL Costs: `/api/rcl-costs` (DP World Sokhna cost invoices)
+
+`POST /api/rcl-costs/extract` reads DP World Sokhna supplier invoices (template `DP_WORLD_SOKHNA_COST_INVOICE_V1`) and returns one Cost Line Candidate per printed charge row. It is listed in Swagger under **RCL Costs**. It is extraction only: nothing is written to Dynamics or to any other system.
+
+- **Authentication:** the same Dynamics Bearer token check as the RCL Sales routes (see above). Anonymous, `Ticket`, unverifiable or unavailable-Dynamics callers are refused before any PDF is parsed.
+- **Uploads:** one or more PDFs in the field `file`. One PDF may hold several invoices (one per page, each with its own `SALES - INVOICE` heading and `Invoice No:`). A page without that heading is refused, because its invoice boundary cannot be proven.
+- **Parsing:** PyMuPDF's native text and word coordinates. No OCR and no AI model. Printed values are kept exactly as printed, including thousands separators and the trailing digit of `MESCO AS AGENT FOR RCL FEEDER1`.
+- **Financial checks** (`financialReconciliation.checks`, exact decimal arithmetic, no tolerance): each row's rate × quantity against its printed amount; the charge sum against the printed Sub Total, or against the printed total when no Sub Total and no VAT row are printed; Sub Total + VAT against the total. A missing VAT row is `UNVERIFIABLE`, never zero. Statuses: `PASSED`, `MISMATCH`, `NOT_APPLICABLE`, `UNVERIFIABLE`. The invoice status is `RECONCILED`, `MISMATCH` or `UNVERIFIABLE`.
+- **Duplicates:** an invoice is identified by its supplier and printed invoice number. Occurrences with identical normalized content are duplicates (`DUPLICATE_OCCURRENCE`), whatever the file hash or page position. Occurrences whose content differs are `CONFLICT`, and the differing fields are listed.
+- **Source keys:** a candidate's `sourceKey` is a SHA-256 over the invoice number, row number, normalized description, printed rate, quantity, amount and currency, so it is stable across occurrences.
+- **Limits:** the same limits as RCL Sales (`RCL_BATCH_MAX_FILES`, `RCL_BATCH_MAX_TOTAL_BYTES`, admission, `RCL_EXTRACT_WORKERS`). Every request reserves only as many pool slots as it can use at once.
+
+Response: `summary` (files, invoice occurrences, unique invoices, duplicate occurrences, conflicts, charge-row occurrences, unique Cost Line Candidates), `files` (each with its invoices, charge candidates, checks and duplicate status, or its own error), `uniqueInvoices` and `uniqueCostLineCandidates`.
+
+Mapping status: every candidate is `vendorMappingStatus: PENDING_MAPPING`, `logisticsServiceMappingStatus: PENDING_MAPPING` and `operationLinkStatus: PENDING_VERIFIED_MATCH`. The PDFs carry no B/L or container numbers, so `blNumber` is `null` and `containerNumbers` is empty. Nothing is attached to an Operation by this endpoint.
+
+Known printed discrepancy in the supplied documents: invoice I3356460 prints row amount 33,455.54 EGP for rate 9.1923 × quantity 3,639.52, which is 33,455.56. It is reported as a `MISMATCH` of −0.02 and is not corrected. Its printed total and VAT arithmetic pass.
+
 ## Audit and UI
 
 | Method | Path | Purpose |

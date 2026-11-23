@@ -38,7 +38,7 @@ def _post(path, headers=None, **kwargs):
 # --- anonymous, invalid and unverifiable callers, on every protected path -------------------------------------------
 
 
-@pytest.mark.parametrize("path", [EXTRACT_PATH, SUBMIT_PATH, LEGACY_PARSE_PATH, LEGACY_SUBMIT_PATH])
+@pytest.mark.parametrize("path", [EXTRACT_PATH, SUBMIT_PATH, LEGACY_PARSE_PATH, LEGACY_SUBMIT_PATH, "/api/rcl-costs/extract"])
 def test_an_anonymous_upload_is_refused_on_every_rcl_path(path):
     response = _post(path, headers={"Authorization": ""}, files=UPLOAD)
     assert response.status_code == 401
@@ -46,7 +46,7 @@ def test_an_anonymous_upload_is_refused_on_every_rcl_path(path):
     assert response.headers["www-authenticate"].startswith("Bearer")
 
 
-@pytest.mark.parametrize("path", [EXTRACT_PATH, SUBMIT_PATH, LEGACY_PARSE_PATH, LEGACY_SUBMIT_PATH])
+@pytest.mark.parametrize("path", [EXTRACT_PATH, SUBMIT_PATH, LEGACY_PARSE_PATH, LEGACY_SUBMIT_PATH, "/api/rcl-costs/extract"])
 def test_a_ticket_credential_is_refused_because_fastapi_cannot_verify_it(path):
     response = _post(path, headers={"Authorization": "Ticket some-ticket"}, files=UPLOAD)
     assert response.status_code == 401

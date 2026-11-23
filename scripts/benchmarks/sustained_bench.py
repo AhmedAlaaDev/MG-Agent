@@ -22,7 +22,8 @@ import time
 
 import httpx
 
-ENDPOINT = "/api/rcl-sales/extract"
+DEFAULT_ENDPOINT = "/api/rcl-sales/extract"
+ACTIVE_ENDPOINT = DEFAULT_ENDPOINT
 
 
 def pdf_files(folder: str) -> list[tuple[str, bytes]]:
@@ -72,10 +73,10 @@ async def client_loop(
         batch = [files[(sequence + offset) % len(files)] for offset in range(per_request)]
         sequence += per_request
         parts = [("file", (name, data, "application/pdf")) for name, data in batch]
-        headers = {"Authorization": f"Ticket bench-user-{index % users}"} if users else {}
+        headers = {"Authorization": f"Bearer user-{index % users}-token"} if users else {}
         started = time.perf_counter_ns()
         try:
-            response = await client.post(base + ENDPOINT, files=parts, headers=headers, timeout=600)
+            response = await client.post(base + ACTIVE_ENDPOINT, files=parts, headers=headers, timeout=600)
             status = response.status_code
             retry_after = response.headers.get("retry-after")
             accepted = status == 200  # admitted and processed, even if some files inside failed
@@ -151,6 +152,7 @@ async def run(args) -> dict:
 
 
 def main() -> None:
+    global ACTIVE_ENDPOINT
     parser = argparse.ArgumentParser()
     parser.add_argument("--base", required=True)
     parser.add_argument("--folder", required=True)
@@ -159,8 +161,10 @@ def main() -> None:
     parser.add_argument("--concurrency", type=int, default=4)
     parser.add_argument("--users", type=int, default=0, help="distinct tokens to rotate; 0 = no Authorization")
     parser.add_argument("--files-per-request", type=int, default=1)
+    parser.add_argument("--endpoint", default=DEFAULT_ENDPOINT, help="extract route to load")
     parser.add_argument("--sample-seconds", type=float, default=3.0)
     args = parser.parse_args()
+    ACTIVE_ENDPOINT = args.endpoint
     print(json.dumps(asyncio.run(run(args))), flush=True)
 
 

@@ -24,6 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from app.core.config import settings
+from app.infrastructure.pdf.parsers.dp_world_cost_parser import CostParseError, parse_dp_world_pdf
 from app.infrastructure.pdf.parsers.pdf_rcl_import_invoice import (
     RclInvoiceParseError,
     parse_rcl_import_invoice_pdf,
@@ -47,6 +48,24 @@ def extract_document(pdf: bytes) -> dict[str, Any]:
         return {"ok": False, "code": exc.code, "message": exc.message}
     except Exception:  # malformed input must never expose a stack trace or content
         return {"ok": False, "code": "MALFORMED_PDF", "message": "The PDF could not be read."}
+
+
+def extract_cost_document(pdf: bytes) -> dict[str, Any]:
+    """Parse every DP World cost invoice in one PDF. Returns {"ok": True, "payload": [InvoicePage, ...]}."""
+    try:
+        return {"ok": True, "payload": parse_dp_world_pdf(pdf)}
+    except CostParseError as exc:
+        return {"ok": False, "code": exc.code, "message": exc.message}
+    except Exception:  # malformed input must never expose a stack trace or content
+        return {"ok": False, "code": "MALFORMED_PDF", "message": "The PDF could not be read."}
+
+
+def dispatch_job(job: tuple[str, bytes]) -> dict[str, Any]:
+    """Run one job of the shared pool. The kind says which parser to use; the Sales path is unchanged."""
+    kind, pdf = job
+    if kind == "costs":
+        return extract_cost_document(pdf)
+    return extract_document(pdf)
 
 
 _SYNCHRONIZE = 0x00100000
@@ -149,7 +168,7 @@ class _Slot:
 class WorkerPool:
     """Bounded parsing: at most `size` documents run at once, each in its own process."""
 
-    def __init__(self, size: int, target: Callable[[bytes], dict[str, Any]] = extract_document) -> None:
+    def __init__(self, size: int, target: Callable[[Any], dict[str, Any]] = dispatch_job) -> None:
         self._slots = [_Slot(target) for _ in range(size)]
         self._free: queue.Queue[_Slot] = queue.Queue()
         for slot in self._slots:
@@ -238,5 +257,10 @@ atexit.register(shutdown_pool)
 
 
 async def extract_in_pool(pdf: bytes) -> dict[str, Any]:
-    """Parse one PDF in an isolated worker. The timeout is read per call, so a change takes effect at once."""
-    return await get_pool().run(pdf, settings.rcl_document_timeout_seconds)
+    """Parse one FAR137 PDF in an isolated worker. The timeout is read per call, so a change takes effect at once."""
+    return await get_pool().run(("sales", pdf), settings.rcl_document_timeout_seconds)
+
+
+async def extract_cost_in_pool(pdf: bytes) -> dict[str, Any]:
+    """Parse one DP World cost PDF in an isolated worker, in the same bounded pool as the Sales parser."""
+    return await get_pool().run(("costs", pdf), settings.rcl_document_timeout_seconds)
