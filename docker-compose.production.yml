@@ -8,6 +8,8 @@ services:
     environment:
       PORT: '8080'
       TESSERACT_CMD: /usr/bin/tesseract
+      # 2 CPUs per container (cpus below). Measured: 4 workers on 2 CPUs gave 123 files/s; 2 gave 276.
+      RCL_EXTRACT_WORKERS: '2'
     ports:
       - '127.0.0.1:8000:8080'
     volumes:
