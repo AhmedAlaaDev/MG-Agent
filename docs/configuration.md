@@ -37,6 +37,11 @@ extraction and polls `GET /extract/invoice/documents/jobs/{job_id}` for the resu
 The existing synchronous `POST /extract/invoice/documents` remains available.
 Jobs run in the single production worker; completed results expire after 15
 minutes, and an in-progress job is lost if the worker restarts.
+Up to 20 reviews run at once; a further upload gets 503 "Document review is
+busy". Within them, OCR and page rendering run two at a time (one per container
+CPU), while Gemini calls and Dynamics lookups run in parallel for every review.
+Dynamics reference data loads during OCR, and each review searches its unique
+B/L references four at a time. Gemini calls time out after 5 minutes.
 Posting reviewed data to `POST /extract/invoice` rechecks operation-scoped lines
 with OCR on only the selected source page(s) and skips Gemini extraction.
 

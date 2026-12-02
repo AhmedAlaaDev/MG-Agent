@@ -387,6 +387,9 @@ If the page is not a B/L, return document_layout unknown and a single record wit
 """
 
 
+GEMINI_TIMEOUT_MS = 5 * 60 * 1000
+
+
 class GeminiClient:
     _client = None
 
@@ -406,7 +409,12 @@ class GeminiClient:
         if not api_key:
             raise ValueError("Gemini is not configured. Set GEMINI_API_KEY in .env.")
 
-        cls._client = genai.Client(api_key=api_key)
+        # The SDK waits forever by default, so one stalled call would never
+        # release its caller (e.g. an invoice review slot).
+        cls._client = genai.Client(
+            api_key=api_key,
+            http_options=genai.types.HttpOptions(timeout=GEMINI_TIMEOUT_MS),
+        )
         return cls._client
 
 

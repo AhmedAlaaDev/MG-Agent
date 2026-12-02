@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import functools
 import io
 import json
 import logging
@@ -13,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, NamedTuple, Optional
 from uuid import UUID, uuid4
 
 logger = logging.getLogger(__name__)
@@ -110,8 +111,22 @@ INVOICE_REVIEW_OCR_DPI = 200
 _FINANCIAL_REVIEW_JOBS: Dict[str, Dict[str, Any]] = {}
 _FINANCIAL_REVIEW_TASKS: set[asyncio.Task[None]] = set()
 _FINANCIAL_REVIEW_JOB_TTL = 15 * 60
-_FINANCIAL_REVIEW_ACTIVE_LIMIT = 2
+# Reviews in progress in this process; each one holds its PDF in memory.
+_FINANCIAL_REVIEW_ACTIVE_LIMIT = 20
 _FINANCIAL_REVIEW_STORED_LIMIT = 100
+# OCR and page rendering are CPU bound, so they run one per CPU
+# (cpus: 2.0 in docker-compose.production.yml). Gemini and Dynamics waits
+# stay outside this pool, so many reviews make progress at once.
+_REVIEW_CPU_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="invoice-review-cpu")
+# Dynamics operation searches run at once per review.
+_OPERATION_MATCH_WIDTH = 4
+
+
+class _ReviewReferences(NamedTuple):
+    client: Any
+    references: Dict[str, List[Dict[str, Any]]]
+    errors: List[str]
+    warning: Optional[str]
 
 
 class FinancialReviewJobStart(BaseModel):
@@ -934,17 +949,22 @@ async def extract_invoice_documents(
 ):
     """Dry run only: split the upload into documents and propose operation matches."""
     request_started = time.perf_counter()
+    # Dynamics reference data does not depend on the upload, so it loads while OCR and AI run.
+    references_task = asyncio.create_task(_load_review_references())
     try:
         file_bytes = await file.read()
         filename = file.filename or "upload.pdf"
         progress_logger.info("Invoice review received upload: bytes=%d", len(file_bytes))
         ocr_started = time.perf_counter()
         progress_logger.info("Invoice review OCR started")
-        extracted = await run_in_threadpool(
-            extract_document_text_professionally,
-            file_bytes,
-            filename,
-            ocr_dpi=INVOICE_REVIEW_OCR_DPI,
+        extracted = await asyncio.get_running_loop().run_in_executor(
+            _REVIEW_CPU_POOL,
+            functools.partial(
+                extract_document_text_professionally,
+                file_bytes,
+                filename,
+                ocr_dpi=INVOICE_REVIEW_OCR_DPI,
+            ),
         )
         progress_logger.info(
             "Invoice review OCR finished: method=%s pages=%s seconds=%.1f",
@@ -999,53 +1019,15 @@ async def extract_invoice_documents(
                 document["payable_currency"] = printed_currency
                 document["currency_source"] = "printed amount in words"
 
-        client = None
-        references: Dict[str, List[Dict[str, Any]]] = {}
-        reference_errors: List[str] = []
-        lookup_started = time.perf_counter()
-        progress_logger.info("Invoice review Dynamics reference lookup started")
-        try:
-            client = await run_in_threadpool(DataverseClientService.get_instance)
-            references, reference_errors = await run_in_threadpool(
-                fetch_single_invoice_reference_data,
-                client,
-            )
-        except Exception as client_exc:
-            warnings.append(f"Dynamics lookups unavailable: {type(client_exc).__name__}")
-            logger.warning("Dataverse client is unavailable for document review: %s", client_exc)
-        progress_logger.info("Invoice review Dynamics reference lookup finished: errors=%d seconds=%.1f", len(reference_errors), time.perf_counter() - lookup_started)
+        client, references, reference_errors, reference_warning = await references_task
+        if reference_warning:
+            warnings.append(reference_warning)
 
-        operation_matches: Dict[tuple[str, str], Dict[str, Any]] = {}
+        operation_matches = await _match_review_operations(client, documents)
         for document in documents:
             payload = to_invoice_payload(document)
             document["invoice_payload"] = payload
-            bill_of_lading = document.get("bill_of_lading")
-            container_number = document.get("container_number")
-            match_key = (
-                str(bill_of_lading or "").strip().upper(),
-                str(container_number or "").strip().upper(),
-            )
-            if match_key not in operation_matches:
-                match_started = time.perf_counter()
-                progress_logger.info("Invoice review operation match started: unique_reference=%d", len(operation_matches) + 1)
-                try:
-                    operation_matches[match_key] = await run_in_threadpool(
-                        find_operation_candidates,
-                        client,
-                        bill_of_lading,
-                        container_number=container_number,
-                    )
-                except Exception as match_exc:
-                    logger.warning("Operation match failed: %s", match_exc)
-                    operation_matches[match_key] = {
-                        "extracted_reference": bill_of_lading,
-                        "status": "error",
-                        "selected_operation_id": None,
-                        "candidates": [],
-                        "error": "Operation search failed.",
-                    }
-                progress_logger.info("Invoice review operation match finished: status=%s seconds=%.1f", operation_matches[match_key].get("status"), time.perf_counter() - match_started)
-            document["operation_match"] = copy.deepcopy(operation_matches[match_key])
+            document["operation_match"] = copy.deepcopy(operation_matches[_operation_match_key(document)])
             if client:
                 document["dynamics_mapping"] = build_single_invoice_lookup_plan(payload, references, reference_errors)
 
@@ -1059,8 +1041,71 @@ async def extract_invoice_documents(
             warnings=warnings,
         )
     except Exception as exc:
+        references_task.cancel()
         logger.exception("Invoice review failed after %.1fs", time.perf_counter() - request_started)
         return FinancialDocumentsResponse(success=False, error=str(exc))
+
+
+async def _load_review_references() -> _ReviewReferences:
+    started = time.perf_counter()
+    progress_logger.info("Invoice review Dynamics reference lookup started")
+    try:
+        client = await run_in_threadpool(DataverseClientService.get_instance)
+        references, errors = await run_in_threadpool(fetch_single_invoice_reference_data, client)
+    except Exception as client_exc:
+        logger.warning("Dataverse client is unavailable for document review: %s", client_exc)
+        return _ReviewReferences(None, {}, [], f"Dynamics lookups unavailable: {type(client_exc).__name__}")
+    progress_logger.info("Invoice review Dynamics reference lookup finished: errors=%d seconds=%.1f", len(errors), time.perf_counter() - started)
+    return _ReviewReferences(client, references, errors, None)
+
+
+def _operation_match_key(document: Dict[str, Any]) -> tuple[str, str]:
+    return (
+        str(document.get("bill_of_lading") or "").strip().upper(),
+        str(document.get("container_number") or "").strip().upper(),
+    )
+
+
+async def _match_review_operations(
+    client: Any,
+    documents: List[Dict[str, Any]],
+) -> Dict[tuple[str, str], Dict[str, Any]]:
+    """Search each unique B/L and container once, several at a time."""
+    first_document_by_key: Dict[tuple[str, str], Dict[str, Any]] = {}
+    for document in documents:
+        first_document_by_key.setdefault(_operation_match_key(document), document)
+    gate = asyncio.Semaphore(_OPERATION_MATCH_WIDTH)
+
+    async def match(document: Dict[str, Any]) -> Dict[str, Any]:
+        async with gate:
+            return await _match_review_operation(client, document)
+
+    matches = await asyncio.gather(*(match(document) for document in first_document_by_key.values()))
+    return dict(zip(first_document_by_key, matches))
+
+
+async def _match_review_operation(client: Any, document: Dict[str, Any]) -> Dict[str, Any]:
+    bill_of_lading = document.get("bill_of_lading")
+    started = time.perf_counter()
+    progress_logger.info("Invoice review operation match started")
+    try:
+        match = await run_in_threadpool(
+            find_operation_candidates,
+            client,
+            bill_of_lading,
+            container_number=document.get("container_number"),
+        )
+    except Exception as match_exc:
+        logger.warning("Operation match failed: %s", match_exc)
+        match = {
+            "extracted_reference": bill_of_lading,
+            "status": "error",
+            "selected_operation_id": None,
+            "candidates": [],
+            "error": "Operation search failed.",
+        }
+    progress_logger.info("Invoice review operation match finished: status=%s seconds=%.1f", match.get("status"), time.perf_counter() - started)
+    return match
 
 
 def _printed_amount_words_currency(raw_text: str, source_pages: List[int]) -> Optional[str]:
@@ -1160,7 +1205,7 @@ def _enrich_scanned_document(document: Dict[str, Any], file_bytes: bytes, filena
 def _enrich_arabic_charge_labels(document: Dict[str, Any], page_bytes: bytes) -> None:
     from app.infrastructure.ai.ai_extractor import extract_invoice_with_llm
 
-    image_bytes = _invoice_table_image(page_bytes)
+    image_bytes = _REVIEW_CPU_POOL.submit(_invoice_table_image, page_bytes).result()
     prompt_text = "Transcribe every charge description in this enlarged invoice table exactly in Arabic and translate it literally into English. Return the printed amount and currency for each row. Do not infer charges from context."
     result = extract_invoice_with_llm(prompt_text, file_bytes=image_bytes, filename="invoice-charge-table.png")
     for item in result.get("line_items") or []:
