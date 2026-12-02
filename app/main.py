@@ -7,8 +7,10 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.caller_identity import DataverseCallerMiddleware
 from app.api.rcl_upload_guard import RclUploadGuard
+from app.api.request_logging import RequestLoggingMiddleware
 from app.api.routers import audit, dynamics, extract, health, invoices, observability, rcl_costs, rcl_invoices, rcl_sales, tariffs, ui, vendor_invoices
 from app.core.config import settings
+from app.infrastructure.observability.event_log import install_log_capture
 
 # The extractor host itself. Pages served from it are same-origin, so this only matters for other callers of the host.
 EXTRACTOR_ORIGIN = "https://crmtools.corporate-mg.com"
@@ -41,6 +43,10 @@ app.add_middleware(DataverseCallerMiddleware)
 # Refuses oversized or over-limit RCL uploads before FastAPI buffers the body. It sits inside CORS, so
 # its refusals (401, 413, 429, 503) also carry the CORS headers a browser needs to read them.
 app.add_middleware(RclUploadGuard)
+
+# Records every request (including the guard's refusals) in the observability event log under a request id.
+app.add_middleware(RequestLoggingMiddleware)
+install_log_capture()
 
 # CORS stays outermost and answers preflight requests. Credentials are not allowed: the API authenticates with a
 # Bearer header and no cookies, and no caller sends credentials (checked in the frontend sources).

@@ -40,6 +40,9 @@ class Settings(BaseSettings):
     gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
     gemini_model: str = Field(default="gemini-3-pro-preview", alias="GEMINI_MODEL")
 
+    # X-API-Key for the observability dashboard data (/observability/*). Empty turns that data off.
+    observability_api_key: str = Field(default="", alias="OBSERVABILITY_API_KEY")
+
     # NestJS backend that stages RCL invoices. Empty disables the submit endpoint.
     rcl_backend_base_url: str = Field(default="", alias="RCL_BACKEND_BASE_URL")
 

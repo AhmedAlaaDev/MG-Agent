@@ -3,248 +3,324 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Extractor Live Status</title>
+  <title>Extractor Observability</title>
   <style>
     :root {
-      --bg: #f5f7fa;
-      --panel: #ffffff;
-      --text: #101828;
-      --muted: #5d6b82;
-      --line: #dde3ec;
-      --track: #edf1f6;
-      --blue: #1f6feb;
-      --green: #067647;
-      --green-bg: #e7f6ee;
-      --red: #b42318;
-      --red-bg: #fdecea;
-      --amber: #a15c07;
-      --amber-bg: #fff4e0;
-      --violet: #6941c6;
-      --violet-bg: #f1ecfd;
-      --gray-bg: #eef1f5;
+      --bg: #f5f7fa; --panel: #ffffff; --text: #101828; --muted: #5d6b82; --line: #dde3ec; --track: #edf1f6;
+      --blue: #1f6feb; --blue-bg: #e8f0fe; --green: #067647; --green-bg: #e7f6ee; --red: #b42318; --red-bg: #fdecea;
+      --amber: #a15c07; --amber-bg: #fff4e0; --violet: #6941c6; --violet-bg: #f1ecfd; --gray-bg: #eef1f5;
+      --shadow: 0 10px 30px rgba(16, 24, 40, .18);
     }
     @media (prefers-color-scheme: dark) {
       :root {
-        --bg: #0f141b;
-        --panel: #171e27;
-        --text: #e6ebf2;
-        --muted: #93a1b5;
-        --line: #2a3441;
-        --track: #222b37;
-        --blue: #5a9cff;
-        --green: #4cc38a;
-        --green-bg: #15301f;
-        --red: #ff7b72;
-        --red-bg: #3a1a18;
-        --amber: #f0b44c;
-        --amber-bg: #3a2b12;
-        --violet: #b69cff;
-        --violet-bg: #2a2142;
-        --gray-bg: #222b37;
+        --bg: #0f141b; --panel: #171e27; --text: #e6ebf2; --muted: #93a1b5; --line: #2a3441; --track: #222b37;
+        --blue: #5a9cff; --blue-bg: #17263d; --green: #4cc38a; --green-bg: #15301f; --red: #ff7b72; --red-bg: #3a1a18;
+        --amber: #f0b44c; --amber-bg: #3a2b12; --violet: #b69cff; --violet-bg: #2a2142; --gray-bg: #222b37;
+        --shadow: 0 10px 30px rgba(0, 0, 0, .5);
       }
     }
     * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      font-family: "Segoe UI", system-ui, Arial, sans-serif;
-      font-size: 14px;
-      color: var(--text);
-      background: var(--bg);
-    }
-    header {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      padding: 14px 24px;
-      background: var(--panel);
-      border-bottom: 1px solid var(--line);
-      position: sticky;
-      top: 0;
-      z-index: 5;
-    }
+    body { margin: 0; font-family: "Segoe UI", system-ui, Arial, sans-serif; font-size: 14px; color: var(--text); background: var(--bg); }
+    header { padding: 14px 24px 0; background: var(--panel); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 5; }
+    .head { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }
     h1 { margin: 0; font-size: 18px; }
     h2 { margin: 0 0 12px; font-size: 15px; }
     .sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
-    .controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-    .live { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .live { display: inline-flex; gap: 6px; align-items: center; font-size: 13px; color: var(--muted); }
     .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--green); }
-    .live.paused .dot { background: var(--amber); }
-    .live.down .dot { background: var(--red); }
-    button, a.button {
-      font: inherit;
-      color: var(--text);
-      background: var(--panel);
-      border: 1px solid var(--line);
-      border-radius: 6px;
-      padding: 6px 12px;
-      cursor: pointer;
-      text-decoration: none;
+    .live.paused .dot { background: var(--amber); } .live.down .dot { background: var(--red); }
+    .tabs { display: flex; gap: 2px; margin-top: 12px; overflow-x: auto; }
+    .tabs button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; color: var(--muted); padding: 8px 14px; }
+    .tabs button.active { color: var(--text); border-bottom-color: var(--blue); font-weight: 600; }
+    button, a.button, input, select {
+      font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px;
     }
+    button, a.button { cursor: pointer; text-decoration: none; white-space: nowrap; }
     button:hover, a.button:hover { border-color: var(--blue); }
+    button:disabled { opacity: .45; cursor: not-allowed; }
+    button.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
+    button.danger { color: var(--red); }
+    input[type="password"] { width: 220px; }
     main { padding: 20px 24px 40px; max-width: 1400px; margin: 0 auto; }
-    .banner {
-      display: none;
-      margin-bottom: 16px;
-      padding: 10px 14px;
-      border-radius: 8px;
-      background: var(--red-bg);
-      color: var(--red);
-    }
+    .banner { display: none; margin-bottom: 16px; padding: 10px 14px; border-radius: 8px; background: var(--red-bg); color: var(--red); }
     .banner.show { display: block; }
-    .kpis {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-      gap: 12px;
-      margin-bottom: 16px;
-    }
-    .panel {
-      background: var(--panel);
-      border: 1px solid var(--line);
-      border-radius: 10px;
-      padding: 16px;
-    }
+    .view { display: none; } .view.active { display: block; }
+    .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 16px; }
+    .card { display: flex; gap: 12px; align-items: center; }
+    .card .icon { width: 36px; height: 36px; border-radius: 50%; display: grid; place-items: center; font-weight: 700; flex: none; }
+    .card .label { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+    .card .title { font-weight: 600; margin-top: 2px; }
+    .tone-ok .icon { background: var(--green-bg); color: var(--green); }
+    .tone-warn .icon { background: var(--amber-bg); color: var(--amber); }
+    .tone-bad .icon { background: var(--red-bg); color: var(--red); }
+    .tone-info .icon { background: var(--blue-bg); color: var(--blue); }
+    .tone-muted .icon { background: var(--gray-bg); color: var(--muted); }
+    .tone-violet .icon { background: var(--violet-bg); color: var(--violet); }
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin-bottom: 16px; }
     .kpi .label { color: var(--muted); font-size: 12px; }
     .kpi .value { font-size: 26px; font-weight: 600; margin-top: 4px; font-variant-numeric: tabular-nums; }
     .kpi .value small { font-size: 14px; color: var(--muted); font-weight: 400; }
     .kpi .note { color: var(--muted); font-size: 12px; margin-top: 2px; }
-    .kpi.warn .value { color: var(--amber); }
-    .kpi.bad .value { color: var(--red); }
+    .kpi.warn .value { color: var(--amber); } .kpi.bad .value { color: var(--red); }
     .grid { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; }
     @media (max-width: 960px) { .grid { grid-template-columns: 1fr; } }
     .stack { display: grid; gap: 16px; align-content: start; }
+    .queues { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; margin-bottom: 16px; }
+    .queue-stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; text-align: center; }
+    .queue-stats div div:first-child { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
+    .queue-stats div div:last-child { font-size: 12px; color: var(--muted); }
     table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
-    th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); white-space: nowrap; }
-    th { color: var(--muted); font-weight: 500; font-size: 12px; }
+    th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+    th { color: var(--muted); font-weight: 500; font-size: 12px; white-space: nowrap; }
+    tbody tr.clickable { cursor: pointer; } tbody tr.clickable:hover td { background: var(--gray-bg); }
     .table-wrap { overflow-x: auto; }
+    .mono { font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+    .msg { max-width: 520px; overflow-wrap: anywhere; }
+    .nowrap { white-space: nowrap; }
     .empty { color: var(--muted); padding: 18px 6px; }
-    .pill {
-      display: inline-block;
-      padding: 2px 8px;
-      border-radius: 999px;
-      font-size: 12px;
-      background: var(--gray-bg);
-      color: var(--muted);
-    }
-    .pill.waiting { background: var(--amber-bg); color: var(--amber); }
+    .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; background: var(--gray-bg); color: var(--muted); white-space: nowrap; }
+    .pill.waiting, .pill.warn { background: var(--amber-bg); color: var(--amber); }
     .pill.cpu { background: var(--violet-bg); color: var(--violet); }
-    .pill.ai { background: var(--gray-bg); color: var(--blue); }
+    .pill.ai, .pill.info { background: var(--blue-bg); color: var(--blue); }
     .pill.ok { background: var(--green-bg); color: var(--green); }
-    .pill.failed { background: var(--red-bg); color: var(--red); }
-    .meter { margin-bottom: 14px; }
-    .meter:last-child { margin-bottom: 0; }
+    .pill.failed, .pill.error { background: var(--red-bg); color: var(--red); }
+    .meter { margin-bottom: 14px; } .meter:last-child { margin-bottom: 0; }
     .meter .row { display: flex; justify-content: space-between; gap: 8px; font-size: 13px; margin-bottom: 5px; }
     .meter .row span:last-child { color: var(--muted); font-variant-numeric: tabular-nums; }
     .bar { height: 8px; background: var(--track); border-radius: 4px; overflow: hidden; }
     .bar > div { height: 100%; width: 0; background: var(--blue); border-radius: 4px; transition: width .4s; }
-    .bar.high > div { background: var(--amber); }
-    .bar.full > div { background: var(--red); }
+    .bar.high > div { background: var(--amber); } .bar.full > div { background: var(--red); }
     dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 14px; margin: 0; font-size: 13px; }
-    dt { color: var(--muted); }
-    dd { margin: 0; font-variant-numeric: tabular-nums; }
+    dt { color: var(--muted); } dd { margin: 0; overflow-wrap: anywhere; }
     .chart { width: 100%; height: 90px; display: block; }
     .legend { display: flex; gap: 14px; font-size: 12px; color: var(--muted); margin-top: 6px; }
     .legend i { display: inline-block; width: 10px; height: 3px; border-radius: 2px; margin-right: 5px; vertical-align: middle; }
-    .stages { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12px; color: var(--muted); margin-bottom: 12px; }
-    @media (max-width: 600px) {
-      header, main { padding-left: 16px; padding-right: 16px; }
-    }
+    .filters { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; margin-bottom: 12px; }
+    .filters label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+    .filters label[hidden] { display: none; }
+    .filters input[type="text"] { min-width: 200px; }
+    .filters .check { flex-direction: row; align-items: center; gap: 6px; padding-bottom: 8px; }
+    .summary { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+    .pager { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; margin-top: 12px; color: var(--muted); }
+    .toolbar { display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+    .drawer-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, .35); display: none; z-index: 20; }
+    .drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(640px, 100%); background: var(--panel); box-shadow: var(--shadow);
+      transform: translateX(100%); transition: transform .2s; z-index: 21; display: flex; flex-direction: column; }
+    .drawer.open { transform: none; } .drawer-backdrop.open { display: block; }
+    .drawer header { position: static; display: flex; justify-content: space-between; align-items: center; padding: 14px 18px; }
+    .drawer .body { padding: 16px 18px; overflow: auto; display: grid; gap: 16px; align-content: start; }
+    pre { margin: 0; padding: 12px; background: var(--gray-bg); border-radius: 8px; overflow: auto; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .timeline { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+    .timeline li { display: flex; gap: 10px; align-items: center; font-size: 13px; }
+    .timeline time { color: var(--muted); font-variant-numeric: tabular-nums; min-width: 84px; }
+    .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: var(--text); color: var(--bg);
+      padding: 8px 14px; border-radius: 6px; opacity: 0; transition: opacity .2s; z-index: 30; pointer-events: none; }
+    .toast.show { opacity: 1; }
+    @media (max-width: 600px) { header, main { padding-left: 16px; padding-right: 16px; } input[type="password"] { width: 100%; } }
   </style>
 </head>
 <body>
   <header>
-    <div>
-      <h1>Extractor Live Status</h1>
-      <div class="sub" id="processLine">Connecting…</div>
+    <div class="head">
+      <div>
+        <h1>Extractor Observability</h1>
+        <div class="sub" id="processLine">Live jobs, capacity, and operational events of this extractor process.</div>
+      </div>
+      <div class="controls">
+        <span class="live" id="live"><span class="dot"></span><span id="liveText">Live</span></span>
+        <input type="password" id="apiKey" placeholder="X-API-Key (OBSERVABILITY_API_KEY)" autocomplete="off" aria-label="Observability API key">
+        <button type="button" id="saveKey">Connect</button>
+        <button type="button" id="pause">Pause</button>
+        <a class="button" href="audit">Upload audit</a>
+      </div>
     </div>
-    <div class="controls">
-      <span class="live" id="live"><span class="dot"></span><span id="liveText">Live</span></span>
-      <button type="button" id="pause">Pause</button>
-      <a class="button" href="audit">Upload audit</a>
-    </div>
+    <nav class="tabs" role="tablist">
+      <button type="button" data-view="overview" class="active">Overview</button>
+      <button type="button" data-view="jobs">Jobs &amp; queues</button>
+      <button type="button" data-view="live">Live feed</button>
+      <button type="button" data-view="explorer">Logs explorer</button>
+    </nav>
   </header>
 
   <main>
-    <div class="banner" id="banner">The service is not answering. Retrying every few seconds.</div>
+    <div class="banner" id="banner"></div>
 
-    <section class="kpis">
-      <div class="panel kpi" id="kpiRunning"><div class="label">Invoice reviews running</div><div class="value">–</div><div class="note"></div></div>
-      <div class="panel kpi" id="kpiWaiting"><div class="label">Waiting for a CPU</div><div class="value">–</div><div class="note"></div></div>
-      <div class="panel kpi" id="kpiFinished"><div class="label">Finished in last 15 min</div><div class="value">–</div><div class="note"></div></div>
-      <div class="panel kpi" id="kpiRcl"><div class="label">RCL requests running</div><div class="value">–</div><div class="note"></div></div>
-      <div class="panel kpi" id="kpiCpu"><div class="label">CPU in use</div><div class="value">–</div><div class="note"></div></div>
-      <div class="panel kpi" id="kpiMemory"><div class="label">Memory used</div><div class="value">–</div><div class="note"></div></div>
+    <!-- Overview -->
+    <section class="view active" id="view-overview">
+      <div class="cards">
+        <div class="panel card" id="cardHealth"><div class="icon">✓</div><div><div class="label">System health</div><div class="title">–</div></div></div>
+        <div class="panel card" id="cardQueue"><div class="icon">≡</div><div><div class="label">Queue status</div><div class="title">–</div></div></div>
+        <div class="panel card tone-violet" id="cardActive"><div class="icon">▶</div><div><div class="label">Active / waiting</div><div class="title">–</div></div></div>
+        <div class="panel card" id="cardDeps"><div class="icon">⇄</div><div><div class="label">Dependencies</div><div class="title">–</div></div></div>
+      </div>
+      <div class="kpis">
+        <div class="panel kpi" id="kpiRunning"><div class="label">Invoice reviews running</div><div class="value">–</div><div class="note"></div></div>
+        <div class="panel kpi" id="kpiWaiting"><div class="label">Waiting for a CPU</div><div class="value">–</div><div class="note"></div></div>
+        <div class="panel kpi" id="kpiFinished"><div class="label">Finished in last 15 min</div><div class="value">–</div><div class="note"></div></div>
+        <div class="panel kpi" id="kpiRcl"><div class="label">RCL requests running</div><div class="value">–</div><div class="note"></div></div>
+        <div class="panel kpi" id="kpiCpu"><div class="label">CPU in use</div><div class="value">–</div><div class="note"></div></div>
+        <div class="panel kpi" id="kpiMemory"><div class="label">Memory used</div><div class="value">–</div><div class="note"></div></div>
+      </div>
+      <div class="grid">
+        <div class="stack">
+          <section class="panel">
+            <h2>Last 5 minutes</h2>
+            <svg class="chart" id="chart" viewBox="0 0 600 90" preserveAspectRatio="none" role="img" aria-label="Running reviews and CPU in use over the last five minutes"></svg>
+            <div class="legend"><span><i style="background:var(--blue)"></i>Reviews running</span><span><i style="background:var(--violet)"></i>CPUs in use</span></div>
+          </section>
+          <section class="panel">
+            <div class="toolbar"><h2 style="margin:0">Recent warnings and errors</h2><button type="button" data-goto="explorer">Open explorer</button></div>
+            <div class="table-wrap"><table><thead><tr><th>Time</th><th>Level</th><th>Message</th><th>Job</th></tr></thead><tbody id="recentProblems"></tbody></table></div>
+          </section>
+        </div>
+        <div class="stack">
+          <section class="panel">
+            <h2>Capacity</h2>
+            <div class="meter" id="mReviews"><div class="row"><span>Invoice reviews</span><span></span></div><div class="bar"><div></div></div></div>
+            <div class="meter" id="mRclRequests"><div class="row"><span>RCL requests</span><span></span></div><div class="bar"><div></div></div></div>
+            <div class="meter" id="mRclDocuments"><div class="row"><span>RCL documents</span><span></span></div><div class="bar"><div></div></div></div>
+            <div class="meter" id="mRclWorkers"><div class="row"><span>RCL workers busy</span><span></span></div><div class="bar"><div></div></div></div>
+            <div class="meter" id="mCpu"><div class="row"><span>Container CPU</span><span></span></div><div class="bar"><div></div></div></div>
+            <div class="meter" id="mMemory"><div class="row"><span>Container memory</span><span></span></div><div class="bar"><div></div></div></div>
+          </section>
+          <section class="panel"><h2>Service</h2><dl id="service"></dl></section>
+        </div>
+      </div>
     </section>
 
-    <div class="grid">
-      <div class="stack">
-        <section class="panel">
-          <h2>Invoice review jobs</h2>
-          <div class="stages">
-            Stages:
-            <span class="pill waiting">queued</span>→
-            <span class="pill waiting">waiting for CPU</span>→
-            <span class="pill cpu">reading text</span>→
-            <span class="pill ai">AI</span>→
-            <span class="pill ai">Dynamics</span>→
-            <span class="pill ok">done</span>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr><th>Job</th><th>Stage</th><th>In stage</th><th>Total time</th><th>Upload</th><th>Pages</th><th>Invoices</th><th>Result</th></tr>
-              </thead>
-              <tbody id="jobs"></tbody>
-            </table>
-          </div>
-        </section>
-
-        <section class="panel">
-          <h2>Last 5 minutes</h2>
-          <svg class="chart" id="chart" viewBox="0 0 600 90" preserveAspectRatio="none" role="img" aria-label="Running reviews and CPU in use over the last five minutes"></svg>
-          <div class="legend">
-            <span><i style="background:var(--blue)"></i>Reviews running</span>
-            <span><i style="background:var(--violet)"></i>CPUs in use</span>
-          </div>
-        </section>
+    <!-- Jobs and queues -->
+    <section class="view" id="view-jobs">
+      <div class="queues">
+        <div class="panel">
+          <h2>Invoice review</h2>
+          <div class="queue-stats" id="qReview"></div>
+        </div>
+        <div class="panel">
+          <h2>RCL extraction</h2>
+          <div class="queue-stats" id="qRcl"></div>
+        </div>
       </div>
+      <section class="panel">
+        <div class="toolbar">
+          <h2 style="margin:0">Invoice review jobs (last 15 minutes)</h2>
+          <span class="sub">queued → waiting for CPU → reading text → AI → Dynamics → done · click a job for its timeline and events</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Job</th><th>Stage</th><th>In stage</th><th>Total time</th><th>Upload</th><th>Pages</th><th>Invoices</th><th>Result</th></tr></thead>
+            <tbody id="jobs"></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
 
-      <div class="stack">
-        <section class="panel">
-          <h2>Capacity</h2>
-          <div class="meter" id="mReviews"><div class="row"><span>Invoice reviews</span><span></span></div><div class="bar"><div></div></div></div>
-          <div class="meter" id="mRclRequests"><div class="row"><span>RCL requests</span><span></span></div><div class="bar"><div></div></div></div>
-          <div class="meter" id="mRclDocuments"><div class="row"><span>RCL documents</span><span></span></div><div class="bar"><div></div></div></div>
-          <div class="meter" id="mRclWorkers"><div class="row"><span>RCL workers busy</span><span></span></div><div class="bar"><div></div></div></div>
-          <div class="meter" id="mCpu"><div class="row"><span>Container CPU</span><span></span></div><div class="bar"><div></div></div></div>
-          <div class="meter" id="mMemory"><div class="row"><span>Container memory</span><span></span></div><div class="bar"><div></div></div></div>
-        </section>
+    <!-- Live feed -->
+    <section class="view" id="view-live">
+      <section class="panel">
+        <div class="filters">
+          <label>Search <input type="text" id="liveSearch" placeholder="Message, path, context…"></label>
+          <label>Level <select id="liveLevel"><option value="">Any</option><option value="info">info</option><option value="warn">warn</option><option value="error">error</option></select></label>
+          <label class="check"><input type="checkbox" id="liveAuto" checked> Auto-refresh every 5s</label>
+          <button type="button" id="liveRefresh">Refresh</button>
+          <button type="button" class="danger" id="liveClear">Clear all events</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Time</th><th>Level</th><th>Type</th><th>Message</th><th>Status</th><th>Duration</th><th>Job</th></tr></thead>
+            <tbody id="liveRows"></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
 
-        <section class="panel">
-          <h2>Service</h2>
-          <dl id="service"></dl>
-        </section>
-      </div>
-    </div>
+    <!-- Explorer -->
+    <section class="view" id="view-explorer">
+      <section class="panel">
+        <div class="filters">
+          <label>Search <input type="text" id="exSearch" placeholder="Message, path, context, error…"></label>
+          <label>Route <input type="text" id="exRoute" placeholder="/extract/invoice"></label>
+          <label>Job <input type="text" id="exJob" placeholder="8-character id" size="10"></label>
+          <label>Request id <input type="text" id="exRequest" size="16"></label>
+          <label>Level <select id="exLevel"><option value="">Any</option><option value="info">info</option><option value="warn">warn</option><option value="error">error</option></select></label>
+          <label>Event type
+            <select id="exType">
+              <option value="">Any</option>
+              <option value="http.request.completed">HTTP request</option>
+              <option value="invoice_review.job.started">Review job started</option>
+              <option value="invoice_review.job.stage">Review job stage</option>
+              <option value="invoice_review.job.completed">Review job completed</option>
+              <option value="invoice_review.job.failed">Review job failed</option>
+              <option value="log.record">Application log</option>
+            </select>
+          </label>
+          <label>Status <input type="text" id="exStatus" placeholder="500, failed…" size="8"></label>
+          <label>Time
+            <select id="exTime"><option value="1h">Last hour</option><option value="24h" selected>Last 24 hours</option><option value="today">Today</option><option value="all">All kept</option><option value="custom">Custom</option></select>
+          </label>
+          <label id="exFromWrap" hidden>From <input type="datetime-local" id="exFrom"></label>
+          <label id="exToWrap" hidden>To <input type="datetime-local" id="exTo"></label>
+          <label>Rows <select id="exLimit"><option>25</option><option selected>50</option><option>100</option><option>200</option></select></label>
+          <label>Order <select id="exSort"><option value="desc">Newest first</option><option value="asc">Oldest first</option></select></label>
+          <button type="button" class="primary" id="exSearchBtn">Search</button>
+          <button type="button" id="exReset">Clear filters</button>
+          <button type="button" id="exExport">Download page</button>
+        </div>
+        <div class="summary" id="exSummary"></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Time</th><th>Level</th><th>Type</th><th>Message</th><th>Status</th><th>Duration</th><th>Job</th><th>Request</th></tr></thead>
+            <tbody id="exRows"></tbody>
+          </table>
+        </div>
+        <div class="pager">
+          <span id="exPageInfo"></span>
+          <span class="controls"><button type="button" id="exFirst">First</button><button type="button" id="exPrev">Previous</button><button type="button" id="exNext">Next</button><button type="button" id="exLast">Last</button></span>
+        </div>
+      </section>
+    </section>
   </main>
 
+  <div class="drawer-backdrop" id="drawerBackdrop"></div>
+  <aside class="drawer" id="drawer" aria-hidden="true">
+    <header><h2 style="margin:0" id="drawerTitle"></h2><button type="button" id="drawerClose">Close</button></header>
+    <div class="body" id="drawerBody"></div>
+  </aside>
+  <div class="toast" id="toast"></div>
+
   <script>
-    const POLL_MS = 2000;
-    const HISTORY_POINTS = 150; // 5 minutes at one reading every 2 seconds
+    "use strict";
+    const STATUS_POLL_MS = 2000;
+    const LIVE_POLL_MS = 5000;
+    const HISTORY_POINTS = 150;
+    const KEY_STORAGE = "extractorObservabilityKey";
     const STAGES = {
-      queued: ["queued", "waiting"],
-      waiting_for_cpu: ["waiting for CPU", "waiting"],
-      reading_text: ["reading text", "cpu"],
-      ai: ["AI", "ai"],
-      dynamics: ["Dynamics", "ai"],
-      done: ["done", "ok"],
+      queued: ["queued", "waiting"], waiting_for_cpu: ["waiting for CPU", "waiting"], reading_text: ["reading text", "cpu"],
+      ai: ["AI", "ai"], dynamics: ["Dynamics", "ai"], done: ["done", "ok"],
     };
     const history = [];
-    let paused = false;
-    let timer = null;
+    const state = { view: "overview", paused: false, status: null, explorerPage: 1, explorerTotalPages: 1, explorerRows: [] };
+    let statusTimer = null;
+    let liveTimer = null;
 
     const $ = (id) => document.getElementById(id);
+
+    function storedKey() { try { return sessionStorage.getItem(KEY_STORAGE) || ""; } catch { return ""; } }
+    function storeKey(key) { try { sessionStorage.setItem(KEY_STORAGE, key); } catch { /* private mode */ } }
+
+    async function api(path, options = {}) {
+      const key = $("apiKey").value.trim() || storedKey();
+      if (!key) throw Object.assign(new Error("Enter the X-API-Key (OBSERVABILITY_API_KEY) to see this dashboard."), { auth: true });
+      const response = await fetch(`observability/${path}`, { cache: "no-store", ...options, headers: { "X-API-Key": key } });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) throw Object.assign(new Error(body.detail || `Request failed (${response.status})`), { auth: response.status === 401 || response.status === 503 });
+      return body;
+    }
+
+    function showBanner(message) { $("banner").textContent = message || ""; $("banner").classList.toggle("show", Boolean(message)); }
+    function toast(message) { const t = $("toast"); t.textContent = message; t.classList.add("show"); setTimeout(() => t.classList.remove("show"), 1600); }
+    function setLive(kind, text) { $("live").className = `live ${kind}`; $("liveText").textContent = text; }
 
     function seconds(value) {
       if (value == null) return "–";
@@ -253,85 +329,37 @@
       if (minutes < 60) return `${minutes}m ${Math.round(value % 60)}s`;
       return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
     }
+    const clock = (iso) => new Date(iso).toLocaleTimeString();
+    const fullTime = (iso) => new Date(iso).toLocaleString();
+    const millis = (ms) => ms == null ? "–" : ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`;
 
-    function setKpi(id, value, note, level) {
-      const card = $(id);
-      card.querySelector(".value").innerHTML = value;
-      card.querySelector(".note").textContent = note || "";
-      card.classList.toggle("warn", level === "warn");
-      card.classList.toggle("bad", level === "bad");
+    function el(tag, props = {}, ...children) {
+      const node = document.createElement(tag);
+      Object.assign(node, props);
+      for (const child of children) if (child != null) node.append(child instanceof Node ? child : String(child));
+      return node;
     }
+    const pill = (text, kind) => el("span", { className: `pill ${kind || ""}` }, text);
+    function emptyRow(body, colSpan, text) { body.replaceChildren(el("tr", {}, el("td", { colSpan, className: "empty" }, text))); }
 
+    // ---------- Overview ----------
+    function setCard(id, tone, title) { const card = $(id); card.className = `panel card tone-${tone}`; card.querySelector(".title").textContent = title; }
+    function setKpi(id, html, note, level) {
+      const card = $(id);
+      card.querySelector(".value").innerHTML = html;
+      card.querySelector(".note").textContent = note || "";
+      card.classList.toggle("warn", level === "warn"); card.classList.toggle("bad", level === "bad");
+    }
     function setMeter(id, used, limit, text) {
-      const meter = $(id);
-      const ratio = limit ? Math.min(used / limit, 1) : 0;
+      const meter = $(id); const ratio = limit ? Math.min(used / limit, 1) : 0;
       meter.querySelector(".row span:last-child").textContent = text;
       meter.querySelector(".bar > div").style.width = `${(ratio * 100).toFixed(1)}%`;
       const bar = meter.querySelector(".bar");
-      bar.classList.toggle("high", ratio >= 0.7 && ratio < 0.95);
-      bar.classList.toggle("full", ratio >= 0.95);
+      bar.classList.toggle("high", ratio >= 0.7 && ratio < 0.95); bar.classList.toggle("full", ratio >= 0.95);
     }
 
-    function pill(text, kind) {
-      const span = document.createElement("span");
-      span.className = `pill ${kind || ""}`;
-      span.textContent = text;
-      return span;
-    }
-
-    function cell(row, content) {
-      const td = document.createElement("td");
-      if (content instanceof Node) td.appendChild(content);
-      else td.textContent = content;
-      row.appendChild(td);
-    }
-
-    function renderJobs(jobs) {
-      const body = $("jobs");
-      body.replaceChildren();
-      if (!jobs.length) {
-        const row = document.createElement("tr");
-        const td = document.createElement("td");
-        td.colSpan = 8;
-        td.className = "empty";
-        td.textContent = "No invoice reviews in the last 15 minutes.";
-        row.appendChild(td);
-        body.appendChild(row);
-        return;
-      }
-      for (const job of jobs) {
-        const row = document.createElement("tr");
-        const [label, kind] = STAGES[job.stage] || [job.stage || "–", ""];
-        cell(row, job.id);
-        cell(row, pill(label, kind));
-        cell(row, job.status === "running" ? seconds(job.stageSeconds) : "–");
-        cell(row, seconds(job.status === "running" ? job.ageSeconds : job.durationSeconds));
-        cell(row, `${job.uploadKb.toLocaleString()} KB`);
-        cell(row, job.pages ?? "–");
-        cell(row, job.documents ?? "–");
-        if (job.success === true) cell(row, pill("success", "ok"));
-        else if (job.success === false) cell(row, pill("failed", "failed"));
-        else cell(row, pill("running", "ai"));
-        body.appendChild(row);
-      }
-    }
-
-    function renderChart() {
-      const svg = $("chart");
-      const maxReviews = Math.max(4, ...history.map((point) => point.running));
-      const maxCpu = Math.max(2, ...history.map((point) => point.cpus || 0));
-      const x = (index) => (index / (HISTORY_POINTS - 1)) * 600;
-      const line = (pick, max) => history
-        .map((point, index) => `${x(HISTORY_POINTS - history.length + index).toFixed(1)},${(86 - (pick(point) / max) * 80).toFixed(1)}`)
-        .join(" ");
-      svg.innerHTML = `
-        <line x1="0" y1="86" x2="600" y2="86" stroke="var(--line)" stroke-width="1" />
-        <polyline fill="none" stroke="var(--blue)" stroke-width="2" vector-effect="non-scaling-stroke" points="${line((p) => p.running, maxReviews)}" />
-        <polyline fill="none" stroke="var(--violet)" stroke-width="2" vector-effect="non-scaling-stroke" points="${line((p) => p.cpus || 0, maxCpu)}" />`;
-    }
-
-    function render(status) {
-      const { process, invoiceReview: review, rcl, gemini } = status;
+    function renderOverview(status) {
+      const { process, invoiceReview: review, rcl, dependencies } = status;
       const jobs = review.jobs;
       const running = jobs.filter((job) => job.status === "running");
       const waiting = running.filter((job) => job.stage === "queued" || job.stage === "waiting_for_cpu");
@@ -339,46 +367,39 @@
       const failed = finished.filter((job) => job.success === false);
       const durations = finished.map((job) => job.durationSeconds).sort((a, b) => a - b);
       const median = durations.length ? durations[Math.floor(durations.length / 2)] : null;
+      const rclActive = rcl.admission.activeRequests;
+      const depsOk = dependencies.gemini.configured && dependencies.dataverse.configured;
 
-      setKpi("kpiRunning", `${running.length} <small>/ ${review.activeLimit}</small>`,
-        running.length >= review.activeLimit ? "Full: new uploads get “busy”" : "",
+      setCard("cardHealth", failed.length || !depsOk ? "warn" : "ok", failed.length ? `Warning · ${failed.length} failed review${failed.length > 1 ? "s" : ""}` : depsOk ? "Healthy" : "Warning · configuration missing");
+      setCard("cardQueue", running.length || rclActive ? "info" : "muted", running.length || rclActive ? "Running" : "Idle");
+      $("cardActive").querySelector(".title").textContent = `${running.length - waiting.length + rclActive} active / ${waiting.length} waiting`;
+      setCard("cardDeps", depsOk ? "ok" : "bad", `Gemini ${dependencies.gemini.configured ? "✓" : "✗"} · Dynamics ${dependencies.dataverse.configured ? "✓" : "✗"}`);
+
+      setKpi("kpiRunning", `${running.length} <small>/ ${review.activeLimit}</small>`, running.length >= review.activeLimit ? "Full: new uploads get “busy”" : "",
         running.length >= review.activeLimit ? "bad" : running.length >= review.activeLimit * 0.7 ? "warn" : "");
       setKpi("kpiWaiting", String(waiting.length), `${review.cpuWorkers} reading text at a time`, waiting.length > 4 ? "warn" : "");
-      setKpi("kpiFinished", String(finished.length),
-        failed.length ? `${failed.length} failed · median ${seconds(median)}` : finished.length ? `median ${seconds(median)}` : "",
-        failed.length ? "bad" : "");
-      setKpi("kpiRcl", `${rcl.admission.activeRequests} <small>/ ${rcl.limits.requests}</small>`,
-        `${rcl.admission.activeCallers} users · ${rcl.admission.activeDocuments} documents`,
-        rcl.admission.activeRequests >= rcl.limits.requests ? "bad" : "");
+      setKpi("kpiFinished", String(finished.length), failed.length ? `${failed.length} failed · median ${seconds(median)}` : finished.length ? `median ${seconds(median)}` : "", failed.length ? "bad" : "");
+      setKpi("kpiRcl", `${rclActive} <small>/ ${rcl.limits.requests}</small>`, `${rcl.admission.activeCallers} users · ${rcl.admission.activeDocuments} documents`, rclActive >= rcl.limits.requests ? "bad" : "");
       setKpi("kpiCpu", process.cpusInUse == null ? "–" : `${process.cpusInUse.toFixed(2)} <small>/ ${process.cpuLimit ?? "?"}</small>`,
-        process.loadAverage1m == null ? "" : `host load ${process.loadAverage1m}`,
-        process.cpuLimit && process.cpusInUse >= process.cpuLimit * 0.9 ? "warn" : "");
+        process.loadAverage1m == null ? "" : `host load ${process.loadAverage1m}`, process.cpuLimit && process.cpusInUse >= process.cpuLimit * 0.9 ? "warn" : "");
       const memory = process.containerMemoryMb ?? process.memoryRssMb;
       const memoryLimit = process.containerMemoryLimitMb;
-      setKpi("kpiMemory", memory == null ? "–" : `${Math.round(memory)} <small>MB${memoryLimit ? ` / ${Math.round(memoryLimit)}` : ""}</small>`,
-        "", memoryLimit && memory >= memoryLimit * 0.85 ? "bad" : memoryLimit && memory >= memoryLimit * 0.7 ? "warn" : "");
+      setKpi("kpiMemory", memory == null ? "–" : `${Math.round(memory)} <small>MB${memoryLimit ? ` / ${Math.round(memoryLimit)}` : ""}</small>`, "",
+        memoryLimit && memory >= memoryLimit * 0.85 ? "bad" : memoryLimit && memory >= memoryLimit * 0.7 ? "warn" : "");
 
       setMeter("mReviews", running.length, review.activeLimit, `${running.length} / ${review.activeLimit}`);
-      setMeter("mRclRequests", rcl.admission.activeRequests, rcl.limits.requests, `${rcl.admission.activeRequests} / ${rcl.limits.requests}`);
+      setMeter("mRclRequests", rclActive, rcl.limits.requests, `${rclActive} / ${rcl.limits.requests}`);
       setMeter("mRclDocuments", rcl.admission.activeDocuments, rcl.limits.documents, `${rcl.admission.activeDocuments} / ${rcl.limits.documents}`);
-      if (rcl.workers) {
-        const busy = rcl.workers.workers - rcl.workers.idle;
-        setMeter("mRclWorkers", busy, rcl.workers.workers, `${busy} / ${rcl.workers.workers}`);
-      } else {
-        setMeter("mRclWorkers", 0, 1, `not started (${rcl.configuredWorkers} configured)`);
-      }
-      setMeter("mCpu", process.cpusInUse || 0, process.cpuLimit || 1,
-        process.cpusInUse == null ? "measuring…" : `${process.cpusInUse.toFixed(2)} / ${process.cpuLimit ?? "?"} CPUs`);
-      setMeter("mMemory", memory || 0, memoryLimit || 1,
-        memory == null ? "unavailable" : `${Math.round(memory)}${memoryLimit ? ` / ${Math.round(memoryLimit)}` : ""} MB`);
+      if (rcl.workers) { const busy = rcl.workers.workers - rcl.workers.idle; setMeter("mRclWorkers", busy, rcl.workers.workers, `${busy} / ${rcl.workers.workers}`); }
+      else setMeter("mRclWorkers", 0, 1, `not started (${rcl.configuredWorkers} configured)`);
+      setMeter("mCpu", process.cpusInUse || 0, process.cpuLimit || 1, process.cpusInUse == null ? "measuring…" : `${process.cpusInUse.toFixed(2)} / ${process.cpuLimit ?? "?"} CPUs`);
+      setMeter("mMemory", memory || 0, memoryLimit || 1, memory == null ? "unavailable" : `${Math.round(memory)}${memoryLimit ? ` / ${Math.round(memoryLimit)}` : ""} MB`);
 
-      renderJobs(jobs);
-
-      const started = new Date(process.startedAt * 1000);
-      $("processLine").textContent = `Process ${process.pid} · started ${started.toLocaleString()} (up ${seconds(process.uptimeSeconds)})`;
+      $("processLine").textContent = `Process ${process.pid} · started ${new Date(process.startedAt * 1000).toLocaleString()} (up ${seconds(process.uptimeSeconds)})`;
       const service = [
-        ["Gemini", gemini.configured ? gemini.model : "not configured"],
-        ["Gemini timeout", `${gemini.timeoutSeconds}s per call`],
+        ["Gemini", dependencies.gemini.configured ? dependencies.gemini.model : "not configured"],
+        ["Gemini timeout", `${dependencies.gemini.timeoutSeconds}s per call`],
+        ["Dynamics", dependencies.dataverse.configured ? "configured" : "not configured"],
         ["Review results kept", seconds(review.resultTtlSeconds)],
         ["RCL per-user limit", rcl.limits.requestsPerUser],
         ["RCL worker restarts", rcl.workers ? rcl.workers.restarts : "–"],
@@ -386,50 +407,246 @@
         ["Threads", process.threads],
         ["Updated", new Date(status.generatedAt * 1000).toLocaleTimeString()],
       ];
-      const list = $("service");
-      list.replaceChildren();
-      for (const [term, detail] of service) {
-        const dt = document.createElement("dt");
-        dt.textContent = term;
-        const dd = document.createElement("dd");
-        dd.textContent = detail;
-        list.append(dt, dd);
-      }
+      $("service").replaceChildren(...service.flatMap(([term, detail]) => [el("dt", {}, term), el("dd", {}, detail)]));
 
       history.push({ running: running.length, cpus: process.cpusInUse });
       if (history.length > HISTORY_POINTS) history.shift();
       renderChart();
     }
 
-    function setLive(state, text) {
-      $("live").className = `live ${state}`;
-      $("liveText").textContent = text;
+    function renderChart() {
+      const maxReviews = Math.max(4, ...history.map((p) => p.running));
+      const maxCpu = Math.max(2, ...history.map((p) => p.cpus || 0));
+      const x = (i) => (i / (HISTORY_POINTS - 1)) * 600;
+      const line = (pick, max) => history.map((p, i) => `${x(HISTORY_POINTS - history.length + i).toFixed(1)},${(86 - (pick(p) / max) * 80).toFixed(1)}`).join(" ");
+      $("chart").innerHTML = `<line x1="0" y1="86" x2="600" y2="86" stroke="var(--line)" stroke-width="1" />
+        <polyline fill="none" stroke="var(--blue)" stroke-width="2" vector-effect="non-scaling-stroke" points="${line((p) => p.running, maxReviews)}" />
+        <polyline fill="none" stroke="var(--violet)" stroke-width="2" vector-effect="non-scaling-stroke" points="${line((p) => p.cpus || 0, maxCpu)}" />`;
     }
 
-    async function poll() {
-      if (paused) return;
+    async function loadRecentProblems() {
+      const [errors, warnings] = await Promise.all([api("events?level=error&limit=5"), api("events?level=warn&limit=5")]);
+      const rows = [...errors.data, ...warnings.data].sort((a, b) => b.timestamp.localeCompare(a.timestamp)).slice(0, 6);
+      renderEventRows($("recentProblems"), rows, ["time", "level", "message", "job"], "No warnings or errors kept in this process.");
+    }
+
+    // ---------- Jobs ----------
+    function stat(value, label) { return el("div", {}, el("div", {}, value), el("div", {}, label)); }
+
+    function renderJobs(status) {
+      const { invoiceReview: review, rcl } = status;
+      const running = review.jobs.filter((job) => job.status === "running");
+      const waiting = running.filter((job) => job.stage === "queued" || job.stage === "waiting_for_cpu").length;
+      const done = review.jobs.filter((job) => job.status === "completed");
+      $("qReview").replaceChildren(stat(waiting, "waiting"), stat(running.length - waiting, "active"), stat(done.filter((j) => j.success).length, "completed"), stat(done.filter((j) => j.success === false).length, "failed"));
+      const busy = rcl.workers ? rcl.workers.workers - rcl.workers.idle : 0;
+      $("qRcl").replaceChildren(stat(rcl.admission.activeRequests, "requests"), stat(rcl.admission.activeDocuments, "documents"),
+        stat(rcl.workers ? `${busy}/${rcl.workers.workers}` : "–", "workers busy"), stat(rcl.workers ? rcl.workers.restarts : 0, "restarts"));
+
+      const body = $("jobs");
+      if (!review.jobs.length) return emptyRow(body, 8, "No invoice reviews in the last 15 minutes.");
+      body.replaceChildren(...review.jobs.map((job) => {
+        const [label, kind] = STAGES[job.stage] || [job.stage || "–", ""];
+        const result = job.success === true ? pill("success", "ok") : job.success === false ? pill("failed", "failed") : pill("running", "ai");
+        const row = el("tr", { className: "clickable", title: "Show timeline and events" },
+          el("td", { className: "mono" }, job.id), el("td", {}, pill(label, kind)),
+          el("td", {}, job.status === "running" ? seconds(job.stageSeconds) : "–"),
+          el("td", {}, seconds(job.status === "running" ? job.ageSeconds : job.durationSeconds)),
+          el("td", {}, `${job.uploadKb.toLocaleString()} KB`), el("td", {}, job.pages ?? "–"), el("td", {}, job.documents ?? "–"), el("td", {}, result));
+        row.addEventListener("click", () => openJob(job.id));
+        return row;
+      }));
+    }
+
+    async function openJob(jobId) {
+      const job = state.status && state.status.invoiceReview.jobs.find((j) => j.id === jobId);
+      openDrawer(`Job ${jobId}`, [el("p", { className: "sub" }, "Loading…")]);
+      const timeline = el("ol", { className: "timeline" }, ...(job ? job.stages : []).map((s) => {
+        const [label, kind] = STAGES[s.stage] || [s.stage, ""];
+        return el("li", {}, el("time", {}, new Date(s.at * 1000).toLocaleTimeString()), pill(label, kind));
+      }));
+      const details = job ? el("dl", {}, ...[
+        ["Status", job.status], ["Total time", seconds(job.status === "running" ? job.ageSeconds : job.durationSeconds)],
+        ["Upload", `${job.uploadKb.toLocaleString()} KB`], ["Pages", job.pages ?? "–"], ["Invoices found", job.documents ?? "–"],
+        ["Method", job.method ?? "–"], ["Warnings", job.warnings ?? "–"], ["Error", job.error ?? "–"],
+      ].flatMap(([t, d]) => [el("dt", {}, t), el("dd", {}, d)])) : el("p", { className: "sub" }, "This job is no longer kept in memory.");
+      const events = el("tbody");
       try {
-        const response = await fetch("observability/status", { cache: "no-store" });
-        if (!response.ok) throw new Error(String(response.status));
-        render(await response.json());
-        $("banner").classList.remove("show");
-        setLive("", "Live");
-      } catch (error) {
-        $("banner").classList.add("show");
-        setLive("down", "Disconnected");
-      }
-      timer = setTimeout(poll, POLL_MS);
+        const page = await api(`events?jobId=${encodeURIComponent(jobId)}&sortDirection=asc&limit=200`);
+        renderEventRows(events, page.data, ["time", "level", "message"], "No events for this job.");
+      } catch (error) { emptyRow(events, 3, error.message); }
+      openDrawer(`Job ${jobId}`, [
+        el("section", {}, el("h2", {}, "Details"), details),
+        el("section", {}, el("h2", {}, "Stage timeline"), timeline),
+        el("section", {}, el("h2", {}, "Events"), el("div", { className: "table-wrap" }, el("table", {}, events))),
+      ]);
     }
 
-    $("pause").addEventListener("click", () => {
-      paused = !paused;
-      $("pause").textContent = paused ? "Resume" : "Pause";
-      clearTimeout(timer);
-      if (paused) setLive("paused", "Paused");
-      else poll();
-    });
+    // ---------- Events (shared) ----------
+    const COLUMNS = {
+      time: (e) => el("td", { className: "nowrap mono", title: fullTime(e.timestamp) }, clock(e.timestamp)),
+      level: (e) => el("td", {}, pill(e.level, e.level)),
+      type: (e) => el("td", { className: "mono" }, e.eventType),
+      message: (e) => el("td", { className: "msg" }, e.message, e.error ? el("div", { className: "sub" }, e.error.message) : null),
+      status: (e) => el("td", {}, e.status ?? "–"),
+      duration: (e) => el("td", { className: "nowrap" }, millis(e.durationMs)),
+      job: (e) => el("td", { className: "mono" }, e.jobId ?? "–"),
+      request: (e) => el("td", { className: "mono" }, e.requestId ?? "–"),
+    };
 
-    poll();
+    function renderEventRows(body, events, columns, emptyText) {
+      if (!events.length) return emptyRow(body, columns.length, emptyText);
+      body.replaceChildren(...events.map((event) => {
+        const row = el("tr", { className: "clickable", title: "Show details" }, ...columns.map((c) => COLUMNS[c](event)));
+        row.addEventListener("click", () => openEvent(event));
+        return row;
+      }));
+    }
+
+    function openEvent(event) {
+      const json = JSON.stringify(event, null, 2);
+      const copy = el("button", { type: "button" }, "Copy JSON");
+      copy.addEventListener("click", () => navigator.clipboard.writeText(json).then(() => toast("Copied")));
+      const related = [];
+      if (event.jobId) { const b = el("button", { type: "button" }, `All events of job ${event.jobId}`); b.addEventListener("click", () => filterExplorer({ exJob: event.jobId })); related.push(b); }
+      if (event.requestId) { const b = el("button", { type: "button" }, "All events of this request"); b.addEventListener("click", () => filterExplorer({ exRequest: event.requestId })); related.push(b); }
+      openDrawer(event.message, [
+        el("dl", {}, ...[["Time", fullTime(event.timestamp)], ["Level", event.level], ["Type", event.eventType], ["Context", event.context],
+          ["Status", event.status ?? "–"], ["Duration", millis(event.durationMs)], ["Job", event.jobId ?? "–"], ["Request", event.requestId ?? "–"]]
+          .flatMap(([t, d]) => [el("dt", {}, t), el("dd", {}, d)])),
+        event.error ? el("section", {}, el("h2", {}, "Error"), el("pre", {}, event.error.stack || event.error.message)) : null,
+        el("div", { className: "controls" }, copy, ...related),
+        el("pre", {}, json),
+      ]);
+    }
+
+    function openDrawer(title, children) {
+      $("drawerTitle").textContent = title;
+      $("drawerBody").replaceChildren(...children.filter(Boolean));
+      $("drawer").classList.add("open"); $("drawerBackdrop").classList.add("open"); $("drawer").setAttribute("aria-hidden", "false");
+    }
+    function closeDrawer() { $("drawer").classList.remove("open"); $("drawerBackdrop").classList.remove("open"); $("drawer").setAttribute("aria-hidden", "true"); }
+
+    // ---------- Live feed ----------
+    async function loadLive() {
+      const params = new URLSearchParams({ limit: "100" });
+      if ($("liveSearch").value.trim()) params.set("search", $("liveSearch").value.trim());
+      if ($("liveLevel").value) params.set("level", $("liveLevel").value);
+      const page = await api(`events?${params}`);
+      renderEventRows($("liveRows"), page.data, ["time", "level", "type", "message", "status", "duration", "job"], "No events match.");
+    }
+
+    // ---------- Explorer ----------
+    function explorerRange() {
+      const preset = $("exTime").value; const now = new Date();
+      if (preset === "1h") return [new Date(now - 3600e3), null];
+      if (preset === "24h") return [new Date(now - 86400e3), null];
+      if (preset === "today") { const d = new Date(); d.setHours(0, 0, 0, 0); return [d, null]; }
+      if (preset === "custom") return [$("exFrom").value ? new Date($("exFrom").value) : null, $("exTo").value ? new Date($("exTo").value) : null];
+      return [null, null];
+    }
+
+    async function loadExplorer() {
+      const params = new URLSearchParams({ page: String(state.explorerPage), limit: $("exLimit").value, sortDirection: $("exSort").value });
+      const fields = { search: "exSearch", route: "exRoute", jobId: "exJob", requestId: "exRequest", level: "exLevel", eventType: "exType", status: "exStatus" };
+      for (const [name, id] of Object.entries(fields)) { const value = $(id).value.trim(); if (value) params.set(name, value); }
+      const [from, to] = explorerRange();
+      if (from) params.set("from", from.toISOString());
+      if (to) params.set("to", to.toISOString());
+      const page = await api(`events?${params}`);
+      state.explorerRows = page.data;
+      state.explorerTotalPages = page.pagination.totalPages;
+      renderEventRows($("exRows"), page.data, ["time", "level", "type", "message", "status", "duration", "job", "request"], "No events match these filters.");
+      const s = page.summary;
+      $("exSummary").replaceChildren(pill(`${s.total} total`, ""), pill(`${s.error} errors`, "error"), pill(`${s.warn} warnings`, "warn"), pill(`${s.info} info`, "info"));
+      $("exPageInfo").textContent = `Page ${page.pagination.page} of ${page.pagination.totalPages}`;
+      $("exFirst").disabled = $("exPrev").disabled = !page.pagination.hasPreviousPage;
+      $("exNext").disabled = $("exLast").disabled = !page.pagination.hasNextPage;
+    }
+
+    function filterExplorer(values) {
+      for (const id of ["exSearch", "exRoute", "exJob", "exRequest", "exStatus"]) $(id).value = values[id] || "";
+      $("exLevel").value = ""; $("exType").value = ""; $("exTime").value = "all";
+      closeDrawer(); state.explorerPage = 1; switchView("explorer");
+    }
+
+    // ---------- Loops and navigation ----------
+    async function pollStatus() {
+      clearTimeout(statusTimer);
+      if (state.paused) return;
+      try {
+        state.status = await api("status");
+        renderOverview(state.status);
+        renderJobs(state.status);
+        if (state.view === "overview") await loadRecentProblems();
+        showBanner(""); setLive("", "Live");
+      } catch (error) {
+        showBanner(error.message); setLive("down", error.auth ? "Locked" : "Disconnected");
+        if (error.auth) return;
+      }
+      statusTimer = setTimeout(pollStatus, STATUS_POLL_MS);
+    }
+
+    async function pollLive() {
+      clearTimeout(liveTimer);
+      if (state.view !== "live" || state.paused) return;
+      try { await loadLive(); } catch (error) { showBanner(error.message); }
+      if ($("liveAuto").checked) liveTimer = setTimeout(pollLive, LIVE_POLL_MS);
+    }
+
+    function runExplorer() { loadExplorer().catch((error) => showBanner(error.message)); }
+
+    function switchView(view) {
+      state.view = view;
+      document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
+      document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${view}`));
+      if (view === "live") pollLive();
+      if (view === "explorer") runExplorer();
+    }
+
+    document.querySelectorAll(".tabs button").forEach((b) => b.addEventListener("click", () => switchView(b.dataset.view)));
+    document.querySelectorAll("[data-goto]").forEach((b) => b.addEventListener("click", () => switchView(b.dataset.goto)));
+    $("saveKey").addEventListener("click", () => { storeKey($("apiKey").value.trim()); pollStatus(); if (state.view === "live") pollLive(); if (state.view === "explorer") runExplorer(); });
+    $("apiKey").addEventListener("keydown", (e) => { if (e.key === "Enter") $("saveKey").click(); });
+    $("pause").addEventListener("click", () => {
+      state.paused = !state.paused;
+      $("pause").textContent = state.paused ? "Resume" : "Pause";
+      if (state.paused) { clearTimeout(statusTimer); clearTimeout(liveTimer); setLive("paused", "Paused"); }
+      else { pollStatus(); pollLive(); }
+    });
+    $("liveRefresh").addEventListener("click", pollLive);
+    $("liveAuto").addEventListener("change", pollLive);
+    $("liveLevel").addEventListener("change", pollLive);
+    let liveDebounce;
+    $("liveSearch").addEventListener("input", () => { clearTimeout(liveDebounce); liveDebounce = setTimeout(pollLive, 400); });
+    $("liveClear").addEventListener("click", async () => {
+      if (!confirm("Clear every event kept by this extractor process? This cannot be undone.")) return;
+      try { const r = await api("events", { method: "DELETE" }); toast(`Cleared ${r.removed} events`); pollLive(); } catch (error) { showBanner(error.message); }
+    });
+    $("exSearchBtn").addEventListener("click", () => { state.explorerPage = 1; runExplorer(); });
+    for (const id of ["exSearch", "exRoute", "exJob", "exRequest", "exStatus"]) $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") $("exSearchBtn").click(); });
+    for (const id of ["exLevel", "exType", "exLimit", "exSort"]) $(id).addEventListener("change", () => $("exSearchBtn").click());
+    $("exTime").addEventListener("change", () => {
+      const custom = $("exTime").value === "custom";
+      $("exFromWrap").hidden = !custom; $("exToWrap").hidden = !custom;
+      $("exSearchBtn").click();
+    });
+    $("exReset").addEventListener("click", () => { filterExplorer({}); $("exTime").value = "24h"; $("exFromWrap").hidden = $("exToWrap").hidden = true; runExplorer(); });
+    $("exFirst").addEventListener("click", () => { state.explorerPage = 1; runExplorer(); });
+    $("exPrev").addEventListener("click", () => { state.explorerPage = Math.max(1, state.explorerPage - 1); runExplorer(); });
+    $("exNext").addEventListener("click", () => { state.explorerPage += 1; runExplorer(); });
+    $("exLast").addEventListener("click", () => { state.explorerPage = state.explorerTotalPages; runExplorer(); });
+    $("exExport").addEventListener("click", () => {
+      const blob = new Blob([JSON.stringify(state.explorerRows, null, 2)], { type: "application/json" });
+      const link = el("a", { href: URL.createObjectURL(blob), download: `extractor-events-page-${state.explorerPage}.json` });
+      link.click(); URL.revokeObjectURL(link.href);
+    });
+    $("drawerClose").addEventListener("click", closeDrawer);
+    $("drawerBackdrop").addEventListener("click", closeDrawer);
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDrawer(); });
+
+    $("apiKey").value = storedKey();
+    pollStatus();
   </script>
 </body>
 </html>

@@ -43,12 +43,48 @@ CPU), while Gemini calls and Dynamics lookups run in parallel for every review.
 Dynamics reference data loads during OCR, and each review searches its unique
 B/L references four at a time. Gemini calls time out after 5 minutes.
 
-`GET /observability` is a live dashboard of this process, refreshed every two
-seconds from `GET /observability/status`. It shows each invoice review job's
-stage and timings, RCL admission and worker use, container CPU and memory
-(from cgroup v2, so blank outside Linux), and the process start time, which
-changes after each deployment or restart. It holds technical state only (no
-file names, users, or results) and, like `/health`, needs no sign-in.
+## Observability
+
+| Variable | Default | Purpose |
+| -------- | ------- | ------- |
+| `OBSERVABILITY_API_KEY` | empty | `X-API-Key` for `/observability/*` data. Empty answers 503, so the data is never open by default |
+
+`GET /observability` is the dashboard, modelled on the D365FO middleware's
+observability page. The page itself is public; it asks for the key and keeps
+it in session storage only. Its tabs:
+
+- **Overview**: system health, queue status, active/waiting work,
+  dependencies, capacity meters, container CPU and memory (cgroup v2, so blank
+  outside Linux), a five-minute chart, and recent warnings and errors.
+- **Jobs & queues**: invoice review and RCL extraction counters, and each
+  invoice review job of the last 15 minutes. A job opens its stage timeline
+  (queued, waiting for CPU, reading text, AI, Dynamics, done) and its events.
+- **Live feed**: newest 100 events, refreshed every five seconds.
+- **Logs explorer**: filters by text, route, job, request id, level, event
+  type, status, and time, with paging, sorting, level counts, and a JSON
+  download of the page. Any event opens its details.
+
+Data routes, all requiring the key:
+
+- `GET /observability/status`: jobs, capacity, process and dependency state.
+- `GET /observability/events`: events, filtered by `page`, `limit`, `level`,
+  `search`, `eventType`, `status`, `route`, `jobId`, `requestId`, `from`, `to`,
+  and `sortDirection`.
+- `DELETE /observability/events`: clears the event log.
+
+Events are recorded for:
+
+- every HTTP request (method, path without query string, status, duration,
+  request id; the response returns the id as `X-Request-Id`);
+- application warnings and errors;
+- the invoice review progress lines;
+- each review job's start, stage changes, and outcome.
+
+Dashboard, health, favicon, and successful job-status polls are not recorded.
+Events never contain request or response bodies, and jobs are shown by the
+first 8 characters of their id only, because the full id gives access to the
+result. The newest 5,000 events are kept in memory per process, so a restart or
+deployment starts an empty log.
 Posting reviewed data to `POST /extract/invoice` rechecks operation-scoped lines
 with OCR on only the selected source page(s) and skips Gemini extraction.
 

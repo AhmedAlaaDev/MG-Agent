@@ -102,6 +102,7 @@ from app.infrastructure.pdf.parsers.pdf_sea_waybill import (
     parse_consolidation_sea_waybill,
 )
 from app.infrastructure.audit.upload_audit import audit_store
+from app.infrastructure.observability.event_log import EVENTS, bind_job
 
 from app.api.schemas import FinancialDocumentsResponse, InvoiceExtractResponse, MultiInvoiceExtractResponse, MultiInvoiceGroupResult
 
@@ -892,18 +893,30 @@ def _prune_financial_review_jobs() -> None:
 
 def _mark_review_stage(job: Optional[Dict[str, Any]], stage: str, **details: Any) -> None:
     """Record what a review job is doing, for the observability dashboard. No-op outside a job."""
-    if job is not None:
-        job.update(stage=stage, stage_started=time.monotonic(), **details)
+    if job is None:
+        return
+    job.update(stage=stage, stage_started=time.monotonic(), **details)
+    job["stages"].append({"stage": stage, "at": time.time()})
+    EVENTS.emit(
+        "info",
+        f"Invoice review job entered stage {stage}",
+        context="InvoiceReview",
+        event_type="invoice_review.job.stage",
+        jobId=job["short_id"],
+        status=stage,
+        metadata={key: value for key, value in details.items() if value is not None},
+    )
 
 
 def review_jobs_snapshot() -> Dict[str, Any]:
-    """Technical state of the review jobs in this process. No file names, users, or results."""
+    """Technical state of the review jobs in this process. No file names, users, or document contents."""
     now = time.monotonic()
     jobs = [
         {
-            "id": job_id[:8],
+            "id": job["short_id"],
             "status": job["status"],
             "stage": job.get("stage"),
+            "stages": job["stages"],
             "ageSeconds": round(now - job["created_at"], 1),
             "stageSeconds": round(now - job["stage_started"], 1) if job["status"] == "running" else None,
             "durationSeconds": round(job["completed_at"] - job["created_at"], 1) if job["status"] == "completed" else None,
@@ -911,8 +924,11 @@ def review_jobs_snapshot() -> Dict[str, Any]:
             "pages": job.get("pages"),
             "documents": job.get("documents"),
             "success": job["result"].success if job["result"] is not None else None,
+            "method": job["result"].extraction_method if job["result"] is not None else None,
+            "warnings": len(job["result"].warnings or []) if job["result"] is not None else None,
+            "error": job["result"].error if job["result"] is not None else None,
         }
-        for job_id, job in _FINANCIAL_REVIEW_JOBS.items()
+        for job in _FINANCIAL_REVIEW_JOBS.values()
     ]
     jobs.sort(key=lambda job: job["ageSeconds"])
     return {
@@ -926,6 +942,7 @@ def review_jobs_snapshot() -> Dict[str, Any]:
 async def _run_financial_review_job(job_id: str, file_bytes: bytes, filename: str) -> None:
     job = _FINANCIAL_REVIEW_JOBS[job_id]
     _REVIEW_JOB.set(job)
+    bind_job(job["short_id"])
     upload = UploadFile(file=io.BytesIO(file_bytes), filename=filename)
     try:
         result = await extract_invoice_documents(upload)
@@ -936,6 +953,17 @@ async def _run_financial_review_job(job_id: str, file_bytes: bytes, filename: st
         await upload.close()
     _mark_review_stage(job, "done")
     job.update(status="completed", result=result, completed_at=time.monotonic())
+    outcome = "completed" if result.success else "failed"
+    EVENTS.emit(
+        "info" if result.success else "error",
+        f"Invoice review job {outcome}",
+        context="InvoiceReview",
+        event_type=f"invoice_review.job.{outcome}",
+        status=outcome,
+        durationMs=round((job["completed_at"] - job["created_at"]) * 1000),
+        error=None if result.success else {"message": result.error or "Unknown error"},
+        metadata={"pages": job.get("pages"), "documents": len(result.documents or []), "method": result.extraction_method},
+    )
 
 
 @router.post(
@@ -961,8 +989,20 @@ async def start_financial_review_job(file: UploadFile = File(...)) -> FinancialR
         "created_at": created_at,
         "stage": "queued",
         "stage_started": created_at,
+        "stages": [{"stage": "queued", "at": time.time()}],
+        # The full id lets its holder read the result, so only this prefix is shown or logged.
+        "short_id": job_id[:8],
         "upload_kb": round(len(file_bytes) / 1024),
     }
+    EVENTS.emit(
+        "info",
+        "Invoice review job started",
+        context="InvoiceReview",
+        event_type="invoice_review.job.started",
+        jobId=job_id[:8],
+        status="queued",
+        metadata={"uploadKb": round(len(file_bytes) / 1024)},
+    )
     task = asyncio.create_task(_run_financial_review_job(job_id, file_bytes, file.filename or "upload.pdf"))
     _FINANCIAL_REVIEW_TASKS.add(task)
     task.add_done_callback(_FINANCIAL_REVIEW_TASKS.discard)
