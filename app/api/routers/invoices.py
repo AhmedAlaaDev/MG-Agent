@@ -2,7 +2,6 @@
 
 import asyncio
 import copy
-import functools
 import io
 import json
 import logging
@@ -11,6 +10,7 @@ import re
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
@@ -110,6 +110,8 @@ logger = logging.getLogger(__name__)
 INVOICE_REVIEW_OCR_DPI = 200
 _FINANCIAL_REVIEW_JOBS: Dict[str, Dict[str, Any]] = {}
 _FINANCIAL_REVIEW_TASKS: set[asyncio.Task[None]] = set()
+# The job the current review task belongs to; unset for the synchronous review route.
+_REVIEW_JOB: ContextVar[Optional[Dict[str, Any]]] = ContextVar("invoice_review_job", default=None)
 _FINANCIAL_REVIEW_JOB_TTL = 15 * 60
 # Reviews in progress in this process; each one holds its PDF in memory.
 _FINANCIAL_REVIEW_ACTIVE_LIMIT = 20
@@ -888,7 +890,42 @@ def _prune_financial_review_jobs() -> None:
         del _FINANCIAL_REVIEW_JOBS[job_id]
 
 
+def _mark_review_stage(job: Optional[Dict[str, Any]], stage: str, **details: Any) -> None:
+    """Record what a review job is doing, for the observability dashboard. No-op outside a job."""
+    if job is not None:
+        job.update(stage=stage, stage_started=time.monotonic(), **details)
+
+
+def review_jobs_snapshot() -> Dict[str, Any]:
+    """Technical state of the review jobs in this process. No file names, users, or results."""
+    now = time.monotonic()
+    jobs = [
+        {
+            "id": job_id[:8],
+            "status": job["status"],
+            "stage": job.get("stage"),
+            "ageSeconds": round(now - job["created_at"], 1),
+            "stageSeconds": round(now - job["stage_started"], 1) if job["status"] == "running" else None,
+            "durationSeconds": round(job["completed_at"] - job["created_at"], 1) if job["status"] == "completed" else None,
+            "uploadKb": job["upload_kb"],
+            "pages": job.get("pages"),
+            "documents": job.get("documents"),
+            "success": job["result"].success if job["result"] is not None else None,
+        }
+        for job_id, job in _FINANCIAL_REVIEW_JOBS.items()
+    ]
+    jobs.sort(key=lambda job: job["ageSeconds"])
+    return {
+        "activeLimit": _FINANCIAL_REVIEW_ACTIVE_LIMIT,
+        "cpuWorkers": _REVIEW_CPU_POOL._max_workers,
+        "resultTtlSeconds": _FINANCIAL_REVIEW_JOB_TTL,
+        "jobs": jobs,
+    }
+
+
 async def _run_financial_review_job(job_id: str, file_bytes: bytes, filename: str) -> None:
+    job = _FINANCIAL_REVIEW_JOBS[job_id]
+    _REVIEW_JOB.set(job)
     upload = UploadFile(file=io.BytesIO(file_bytes), filename=filename)
     try:
         result = await extract_invoice_documents(upload)
@@ -897,9 +934,8 @@ async def _run_financial_review_job(job_id: str, file_bytes: bytes, filename: st
         result = FinancialDocumentsResponse(success=False, error="Document extraction failed. Please retry.")
     finally:
         await upload.close()
-    _FINANCIAL_REVIEW_JOBS[job_id].update(
-        status="completed", result=result, completed_at=time.monotonic()
-    )
+    _mark_review_stage(job, "done")
+    job.update(status="completed", result=result, completed_at=time.monotonic())
 
 
 @router.post(
@@ -918,7 +954,15 @@ async def start_financial_review_job(file: UploadFile = File(...)) -> FinancialR
     ) >= _FINANCIAL_REVIEW_ACTIVE_LIMIT:
         raise HTTPException(status_code=503, detail="Document review is busy. Please retry shortly.")
     job_id = uuid4().hex
-    _FINANCIAL_REVIEW_JOBS[job_id] = {"status": "running", "result": None}
+    created_at = time.monotonic()
+    _FINANCIAL_REVIEW_JOBS[job_id] = {
+        "status": "running",
+        "result": None,
+        "created_at": created_at,
+        "stage": "queued",
+        "stage_started": created_at,
+        "upload_kb": round(len(file_bytes) / 1024),
+    }
     task = asyncio.create_task(_run_financial_review_job(job_id, file_bytes, file.filename or "upload.pdf"))
     _FINANCIAL_REVIEW_TASKS.add(task)
     task.add_done_callback(_FINANCIAL_REVIEW_TASKS.discard)
@@ -955,16 +999,20 @@ async def extract_invoice_documents(
         file_bytes = await file.read()
         filename = file.filename or "upload.pdf"
         progress_logger.info("Invoice review received upload: bytes=%d", len(file_bytes))
+        job = _REVIEW_JOB.get()
+        _mark_review_stage(job, "waiting_for_cpu")
+
+        def read_text() -> Dict[str, Any]:
+            _mark_review_stage(job, "reading_text")
+            return extract_document_text_professionally(file_bytes, filename, ocr_dpi=INVOICE_REVIEW_OCR_DPI)
+
         ocr_started = time.perf_counter()
         progress_logger.info("Invoice review OCR started")
-        extracted = await asyncio.get_running_loop().run_in_executor(
-            _REVIEW_CPU_POOL,
-            functools.partial(
-                extract_document_text_professionally,
-                file_bytes,
-                filename,
-                ocr_dpi=INVOICE_REVIEW_OCR_DPI,
-            ),
+        extracted = await asyncio.get_running_loop().run_in_executor(_REVIEW_CPU_POOL, read_text)
+        _mark_review_stage(
+            job,
+            "ai",
+            pages=extracted.get("page_count") or (extracted.get("quality") or {}).get("page_count"),
         )
         progress_logger.info(
             "Invoice review OCR finished: method=%s pages=%s seconds=%.1f",
@@ -1019,6 +1067,7 @@ async def extract_invoice_documents(
                 document["payable_currency"] = printed_currency
                 document["currency_source"] = "printed amount in words"
 
+        _mark_review_stage(job, "dynamics", documents=len(documents))
         client, references, reference_errors, reference_warning = await references_task
         if reference_warning:
             warnings.append(reference_warning)

@@ -110,6 +110,15 @@ async def upload_audit_page() -> str:
         """
 
 
+@router.get("/observability", response_class=HTMLResponse, include_in_schema=False)
+async def observability_page() -> str:
+    """Serve the live runtime status dashboard."""
+    try:
+        return read_web_page("observability.html")
+    except FileNotFoundError:
+        return "<h1>observability.html not found</h1>"
+
+
 @router.get("/test/pdf", response_class=HTMLResponse, include_in_schema=False)
 async def test_pdf_upload_page() -> str:
     """Batch PDF review page: every extracted B/L field is editable before export."""

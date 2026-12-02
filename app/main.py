@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.caller_identity import DataverseCallerMiddleware
 from app.api.rcl_upload_guard import RclUploadGuard
-from app.api.routers import audit, dynamics, extract, health, invoices, rcl_costs, rcl_invoices, rcl_sales, tariffs, ui, vendor_invoices
+from app.api.routers import audit, dynamics, extract, health, invoices, observability, rcl_costs, rcl_invoices, rcl_sales, tariffs, ui, vendor_invoices
 from app.core.config import settings
 
 # The extractor host itself. Pages served from it are same-origin, so this only matters for other callers of the host.
@@ -54,6 +54,7 @@ app.add_middleware(
 
 app.include_router(ui.router)
 app.include_router(health.router)
+app.include_router(observability.router)
 app.include_router(audit.router)
 app.include_router(extract.router)
 app.include_router(dynamics.router)

@@ -42,6 +42,13 @@ busy". Within them, OCR and page rendering run two at a time (one per container
 CPU), while Gemini calls and Dynamics lookups run in parallel for every review.
 Dynamics reference data loads during OCR, and each review searches its unique
 B/L references four at a time. Gemini calls time out after 5 minutes.
+
+`GET /observability` is a live dashboard of this process, refreshed every two
+seconds from `GET /observability/status`. It shows each invoice review job's
+stage and timings, RCL admission and worker use, container CPU and memory
+(from cgroup v2, so blank outside Linux), and the process start time, which
+changes after each deployment or restart. It holds technical state only (no
+file names, users, or results) and, like `/health`, needs no sign-in.
 Posting reviewed data to `POST /extract/invoice` rechecks operation-scoped lines
 with OCR on only the selected source page(s) and skips Gemini extraction.
 

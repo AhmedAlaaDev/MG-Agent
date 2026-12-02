@@ -1,0 +1,435 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Extractor Live Status</title>
+  <style>
+    :root {
+      --bg: #f5f7fa;
+      --panel: #ffffff;
+      --text: #101828;
+      --muted: #5d6b82;
+      --line: #dde3ec;
+      --track: #edf1f6;
+      --blue: #1f6feb;
+      --green: #067647;
+      --green-bg: #e7f6ee;
+      --red: #b42318;
+      --red-bg: #fdecea;
+      --amber: #a15c07;
+      --amber-bg: #fff4e0;
+      --violet: #6941c6;
+      --violet-bg: #f1ecfd;
+      --gray-bg: #eef1f5;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f141b;
+        --panel: #171e27;
+        --text: #e6ebf2;
+        --muted: #93a1b5;
+        --line: #2a3441;
+        --track: #222b37;
+        --blue: #5a9cff;
+        --green: #4cc38a;
+        --green-bg: #15301f;
+        --red: #ff7b72;
+        --red-bg: #3a1a18;
+        --amber: #f0b44c;
+        --amber-bg: #3a2b12;
+        --violet: #b69cff;
+        --violet-bg: #2a2142;
+        --gray-bg: #222b37;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", system-ui, Arial, sans-serif;
+      font-size: 14px;
+      color: var(--text);
+      background: var(--bg);
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 24px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--line);
+      position: sticky;
+      top: 0;
+      z-index: 5;
+    }
+    h1 { margin: 0; font-size: 18px; }
+    h2 { margin: 0 0 12px; font-size: 15px; }
+    .sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
+    .controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .live { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--green); }
+    .live.paused .dot { background: var(--amber); }
+    .live.down .dot { background: var(--red); }
+    button, a.button {
+      font: inherit;
+      color: var(--text);
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      padding: 6px 12px;
+      cursor: pointer;
+      text-decoration: none;
+    }
+    button:hover, a.button:hover { border-color: var(--blue); }
+    main { padding: 20px 24px 40px; max-width: 1400px; margin: 0 auto; }
+    .banner {
+      display: none;
+      margin-bottom: 16px;
+      padding: 10px 14px;
+      border-radius: 8px;
+      background: var(--red-bg);
+      color: var(--red);
+    }
+    .banner.show { display: block; }
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 16px;
+    }
+    .kpi .label { color: var(--muted); font-size: 12px; }
+    .kpi .value { font-size: 26px; font-weight: 600; margin-top: 4px; font-variant-numeric: tabular-nums; }
+    .kpi .value small { font-size: 14px; color: var(--muted); font-weight: 400; }
+    .kpi .note { color: var(--muted); font-size: 12px; margin-top: 2px; }
+    .kpi.warn .value { color: var(--amber); }
+    .kpi.bad .value { color: var(--red); }
+    .grid { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; }
+    @media (max-width: 960px) { .grid { grid-template-columns: 1fr; } }
+    .stack { display: grid; gap: 16px; align-content: start; }
+    table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+    th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+    th { color: var(--muted); font-weight: 500; font-size: 12px; }
+    .table-wrap { overflow-x: auto; }
+    .empty { color: var(--muted); padding: 18px 6px; }
+    .pill {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      background: var(--gray-bg);
+      color: var(--muted);
+    }
+    .pill.waiting { background: var(--amber-bg); color: var(--amber); }
+    .pill.cpu { background: var(--violet-bg); color: var(--violet); }
+    .pill.ai { background: var(--gray-bg); color: var(--blue); }
+    .pill.ok { background: var(--green-bg); color: var(--green); }
+    .pill.failed { background: var(--red-bg); color: var(--red); }
+    .meter { margin-bottom: 14px; }
+    .meter:last-child { margin-bottom: 0; }
+    .meter .row { display: flex; justify-content: space-between; gap: 8px; font-size: 13px; margin-bottom: 5px; }
+    .meter .row span:last-child { color: var(--muted); font-variant-numeric: tabular-nums; }
+    .bar { height: 8px; background: var(--track); border-radius: 4px; overflow: hidden; }
+    .bar > div { height: 100%; width: 0; background: var(--blue); border-radius: 4px; transition: width .4s; }
+    .bar.high > div { background: var(--amber); }
+    .bar.full > div { background: var(--red); }
+    dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 14px; margin: 0; font-size: 13px; }
+    dt { color: var(--muted); }
+    dd { margin: 0; font-variant-numeric: tabular-nums; }
+    .chart { width: 100%; height: 90px; display: block; }
+    .legend { display: flex; gap: 14px; font-size: 12px; color: var(--muted); margin-top: 6px; }
+    .legend i { display: inline-block; width: 10px; height: 3px; border-radius: 2px; margin-right: 5px; vertical-align: middle; }
+    .stages { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12px; color: var(--muted); margin-bottom: 12px; }
+    @media (max-width: 600px) {
+      header, main { padding-left: 16px; padding-right: 16px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Extractor Live Status</h1>
+      <div class="sub" id="processLine">Connecting…</div>
+    </div>
+    <div class="controls">
+      <span class="live" id="live"><span class="dot"></span><span id="liveText">Live</span></span>
+      <button type="button" id="pause">Pause</button>
+      <a class="button" href="audit">Upload audit</a>
+    </div>
+  </header>
+
+  <main>
+    <div class="banner" id="banner">The service is not answering. Retrying every few seconds.</div>
+
+    <section class="kpis">
+      <div class="panel kpi" id="kpiRunning"><div class="label">Invoice reviews running</div><div class="value">–</div><div class="note"></div></div>
+      <div class="panel kpi" id="kpiWaiting"><div class="label">Waiting for a CPU</div><div class="value">–</div><div class="note"></div></div>
+      <div class="panel kpi" id="kpiFinished"><div class="label">Finished in last 15 min</div><div class="value">–</div><div class="note"></div></div>
+      <div class="panel kpi" id="kpiRcl"><div class="label">RCL requests running</div><div class="value">–</div><div class="note"></div></div>
+      <div class="panel kpi" id="kpiCpu"><div class="label">CPU in use</div><div class="value">–</div><div class="note"></div></div>
+      <div class="panel kpi" id="kpiMemory"><div class="label">Memory used</div><div class="value">–</div><div class="note"></div></div>
+    </section>
+
+    <div class="grid">
+      <div class="stack">
+        <section class="panel">
+          <h2>Invoice review jobs</h2>
+          <div class="stages">
+            Stages:
+            <span class="pill waiting">queued</span>→
+            <span class="pill waiting">waiting for CPU</span>→
+            <span class="pill cpu">reading text</span>→
+            <span class="pill ai">AI</span>→
+            <span class="pill ai">Dynamics</span>→
+            <span class="pill ok">done</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Job</th><th>Stage</th><th>In stage</th><th>Total time</th><th>Upload</th><th>Pages</th><th>Invoices</th><th>Result</th></tr>
+              </thead>
+              <tbody id="jobs"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="panel">
+          <h2>Last 5 minutes</h2>
+          <svg class="chart" id="chart" viewBox="0 0 600 90" preserveAspectRatio="none" role="img" aria-label="Running reviews and CPU in use over the last five minutes"></svg>
+          <div class="legend">
+            <span><i style="background:var(--blue)"></i>Reviews running</span>
+            <span><i style="background:var(--violet)"></i>CPUs in use</span>
+          </div>
+        </section>
+      </div>
+
+      <div class="stack">
+        <section class="panel">
+          <h2>Capacity</h2>
+          <div class="meter" id="mReviews"><div class="row"><span>Invoice reviews</span><span></span></div><div class="bar"><div></div></div></div>
+          <div class="meter" id="mRclRequests"><div class="row"><span>RCL requests</span><span></span></div><div class="bar"><div></div></div></div>
+          <div class="meter" id="mRclDocuments"><div class="row"><span>RCL documents</span><span></span></div><div class="bar"><div></div></div></div>
+          <div class="meter" id="mRclWorkers"><div class="row"><span>RCL workers busy</span><span></span></div><div class="bar"><div></div></div></div>
+          <div class="meter" id="mCpu"><div class="row"><span>Container CPU</span><span></span></div><div class="bar"><div></div></div></div>
+          <div class="meter" id="mMemory"><div class="row"><span>Container memory</span><span></span></div><div class="bar"><div></div></div></div>
+        </section>
+
+        <section class="panel">
+          <h2>Service</h2>
+          <dl id="service"></dl>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    const POLL_MS = 2000;
+    const HISTORY_POINTS = 150; // 5 minutes at one reading every 2 seconds
+    const STAGES = {
+      queued: ["queued", "waiting"],
+      waiting_for_cpu: ["waiting for CPU", "waiting"],
+      reading_text: ["reading text", "cpu"],
+      ai: ["AI", "ai"],
+      dynamics: ["Dynamics", "ai"],
+      done: ["done", "ok"],
+    };
+    const history = [];
+    let paused = false;
+    let timer = null;
+
+    const $ = (id) => document.getElementById(id);
+
+    function seconds(value) {
+      if (value == null) return "–";
+      if (value < 60) return `${value.toFixed(0)}s`;
+      const minutes = Math.floor(value / 60);
+      if (minutes < 60) return `${minutes}m ${Math.round(value % 60)}s`;
+      return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+    }
+
+    function setKpi(id, value, note, level) {
+      const card = $(id);
+      card.querySelector(".value").innerHTML = value;
+      card.querySelector(".note").textContent = note || "";
+      card.classList.toggle("warn", level === "warn");
+      card.classList.toggle("bad", level === "bad");
+    }
+
+    function setMeter(id, used, limit, text) {
+      const meter = $(id);
+      const ratio = limit ? Math.min(used / limit, 1) : 0;
+      meter.querySelector(".row span:last-child").textContent = text;
+      meter.querySelector(".bar > div").style.width = `${(ratio * 100).toFixed(1)}%`;
+      const bar = meter.querySelector(".bar");
+      bar.classList.toggle("high", ratio >= 0.7 && ratio < 0.95);
+      bar.classList.toggle("full", ratio >= 0.95);
+    }
+
+    function pill(text, kind) {
+      const span = document.createElement("span");
+      span.className = `pill ${kind || ""}`;
+      span.textContent = text;
+      return span;
+    }
+
+    function cell(row, content) {
+      const td = document.createElement("td");
+      if (content instanceof Node) td.appendChild(content);
+      else td.textContent = content;
+      row.appendChild(td);
+    }
+
+    function renderJobs(jobs) {
+      const body = $("jobs");
+      body.replaceChildren();
+      if (!jobs.length) {
+        const row = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = 8;
+        td.className = "empty";
+        td.textContent = "No invoice reviews in the last 15 minutes.";
+        row.appendChild(td);
+        body.appendChild(row);
+        return;
+      }
+      for (const job of jobs) {
+        const row = document.createElement("tr");
+        const [label, kind] = STAGES[job.stage] || [job.stage || "–", ""];
+        cell(row, job.id);
+        cell(row, pill(label, kind));
+        cell(row, job.status === "running" ? seconds(job.stageSeconds) : "–");
+        cell(row, seconds(job.status === "running" ? job.ageSeconds : job.durationSeconds));
+        cell(row, `${job.uploadKb.toLocaleString()} KB`);
+        cell(row, job.pages ?? "–");
+        cell(row, job.documents ?? "–");
+        if (job.success === true) cell(row, pill("success", "ok"));
+        else if (job.success === false) cell(row, pill("failed", "failed"));
+        else cell(row, pill("running", "ai"));
+        body.appendChild(row);
+      }
+    }
+
+    function renderChart() {
+      const svg = $("chart");
+      const maxReviews = Math.max(4, ...history.map((point) => point.running));
+      const maxCpu = Math.max(2, ...history.map((point) => point.cpus || 0));
+      const x = (index) => (index / (HISTORY_POINTS - 1)) * 600;
+      const line = (pick, max) => history
+        .map((point, index) => `${x(HISTORY_POINTS - history.length + index).toFixed(1)},${(86 - (pick(point) / max) * 80).toFixed(1)}`)
+        .join(" ");
+      svg.innerHTML = `
+        <line x1="0" y1="86" x2="600" y2="86" stroke="var(--line)" stroke-width="1" />
+        <polyline fill="none" stroke="var(--blue)" stroke-width="2" vector-effect="non-scaling-stroke" points="${line((p) => p.running, maxReviews)}" />
+        <polyline fill="none" stroke="var(--violet)" stroke-width="2" vector-effect="non-scaling-stroke" points="${line((p) => p.cpus || 0, maxCpu)}" />`;
+    }
+
+    function render(status) {
+      const { process, invoiceReview: review, rcl, gemini } = status;
+      const jobs = review.jobs;
+      const running = jobs.filter((job) => job.status === "running");
+      const waiting = running.filter((job) => job.stage === "queued" || job.stage === "waiting_for_cpu");
+      const finished = jobs.filter((job) => job.status === "completed");
+      const failed = finished.filter((job) => job.success === false);
+      const durations = finished.map((job) => job.durationSeconds).sort((a, b) => a - b);
+      const median = durations.length ? durations[Math.floor(durations.length / 2)] : null;
+
+      setKpi("kpiRunning", `${running.length} <small>/ ${review.activeLimit}</small>`,
+        running.length >= review.activeLimit ? "Full: new uploads get “busy”" : "",
+        running.length >= review.activeLimit ? "bad" : running.length >= review.activeLimit * 0.7 ? "warn" : "");
+      setKpi("kpiWaiting", String(waiting.length), `${review.cpuWorkers} reading text at a time`, waiting.length > 4 ? "warn" : "");
+      setKpi("kpiFinished", String(finished.length),
+        failed.length ? `${failed.length} failed · median ${seconds(median)}` : finished.length ? `median ${seconds(median)}` : "",
+        failed.length ? "bad" : "");
+      setKpi("kpiRcl", `${rcl.admission.activeRequests} <small>/ ${rcl.limits.requests}</small>`,
+        `${rcl.admission.activeCallers} users · ${rcl.admission.activeDocuments} documents`,
+        rcl.admission.activeRequests >= rcl.limits.requests ? "bad" : "");
+      setKpi("kpiCpu", process.cpusInUse == null ? "–" : `${process.cpusInUse.toFixed(2)} <small>/ ${process.cpuLimit ?? "?"}</small>`,
+        process.loadAverage1m == null ? "" : `host load ${process.loadAverage1m}`,
+        process.cpuLimit && process.cpusInUse >= process.cpuLimit * 0.9 ? "warn" : "");
+      const memory = process.containerMemoryMb ?? process.memoryRssMb;
+      const memoryLimit = process.containerMemoryLimitMb;
+      setKpi("kpiMemory", memory == null ? "–" : `${Math.round(memory)} <small>MB${memoryLimit ? ` / ${Math.round(memoryLimit)}` : ""}</small>`,
+        "", memoryLimit && memory >= memoryLimit * 0.85 ? "bad" : memoryLimit && memory >= memoryLimit * 0.7 ? "warn" : "");
+
+      setMeter("mReviews", running.length, review.activeLimit, `${running.length} / ${review.activeLimit}`);
+      setMeter("mRclRequests", rcl.admission.activeRequests, rcl.limits.requests, `${rcl.admission.activeRequests} / ${rcl.limits.requests}`);
+      setMeter("mRclDocuments", rcl.admission.activeDocuments, rcl.limits.documents, `${rcl.admission.activeDocuments} / ${rcl.limits.documents}`);
+      if (rcl.workers) {
+        const busy = rcl.workers.workers - rcl.workers.idle;
+        setMeter("mRclWorkers", busy, rcl.workers.workers, `${busy} / ${rcl.workers.workers}`);
+      } else {
+        setMeter("mRclWorkers", 0, 1, `not started (${rcl.configuredWorkers} configured)`);
+      }
+      setMeter("mCpu", process.cpusInUse || 0, process.cpuLimit || 1,
+        process.cpusInUse == null ? "measuring…" : `${process.cpusInUse.toFixed(2)} / ${process.cpuLimit ?? "?"} CPUs`);
+      setMeter("mMemory", memory || 0, memoryLimit || 1,
+        memory == null ? "unavailable" : `${Math.round(memory)}${memoryLimit ? ` / ${Math.round(memoryLimit)}` : ""} MB`);
+
+      renderJobs(jobs);
+
+      const started = new Date(process.startedAt * 1000);
+      $("processLine").textContent = `Process ${process.pid} · started ${started.toLocaleString()} (up ${seconds(process.uptimeSeconds)})`;
+      const service = [
+        ["Gemini", gemini.configured ? gemini.model : "not configured"],
+        ["Gemini timeout", `${gemini.timeoutSeconds}s per call`],
+        ["Review results kept", seconds(review.resultTtlSeconds)],
+        ["RCL per-user limit", rcl.limits.requestsPerUser],
+        ["RCL worker restarts", rcl.workers ? rcl.workers.restarts : "–"],
+        ["Process memory", process.memoryRssMb == null ? "–" : `${Math.round(process.memoryRssMb)} MB`],
+        ["Threads", process.threads],
+        ["Updated", new Date(status.generatedAt * 1000).toLocaleTimeString()],
+      ];
+      const list = $("service");
+      list.replaceChildren();
+      for (const [term, detail] of service) {
+        const dt = document.createElement("dt");
+        dt.textContent = term;
+        const dd = document.createElement("dd");
+        dd.textContent = detail;
+        list.append(dt, dd);
+      }
+
+      history.push({ running: running.length, cpus: process.cpusInUse });
+      if (history.length > HISTORY_POINTS) history.shift();
+      renderChart();
+    }
+
+    function setLive(state, text) {
+      $("live").className = `live ${state}`;
+      $("liveText").textContent = text;
+    }
+
+    async function poll() {
+      if (paused) return;
+      try {
+        const response = await fetch("observability/status", { cache: "no-store" });
+        if (!response.ok) throw new Error(String(response.status));
+        render(await response.json());
+        $("banner").classList.remove("show");
+        setLive("", "Live");
+      } catch (error) {
+        $("banner").classList.add("show");
+        setLive("down", "Disconnected");
+      }
+      timer = setTimeout(poll, POLL_MS);
+    }
+
+    $("pause").addEventListener("click", () => {
+      paused = !paused;
+      $("pause").textContent = paused ? "Resume" : "Pause";
+      clearTimeout(timer);
+      if (paused) setLive("paused", "Paused");
+      else poll();
+    });
+
+    poll();
+  </script>
+</body>
+</html>

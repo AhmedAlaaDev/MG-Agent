@@ -245,6 +245,13 @@ def get_pool() -> WorkerPool:
         return _pool
 
 
+def pool_snapshot() -> dict[str, int] | None:
+    """The pool's state, or None before the first RCL extraction starts it. Never starts the pool."""
+    with _pool_lock:
+        pool = _pool
+    return pool.snapshot() if pool is not None else None
+
+
 def shutdown_pool() -> None:
     global _pool
     with _pool_lock:
