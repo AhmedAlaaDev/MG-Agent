@@ -220,12 +220,17 @@ def test_the_upload_header_sets_the_owner_for_covered_routes(monkeypatch):
     def upload():
         return owner_bind_for("mesco_operations")
 
+    @app.post("/upload/dataverse/json")
+    def review_upload():
+        return owner_bind_for("mesco_operations")
+
     @app.post("/other")
     def other():
         return owner_bind_for("mesco_operations")
 
     client = TestClient(app)
-    assert client.post("/extract/pdf", headers={"X-MG-User-Id": PAGE_USER}).json() == {
-        "ownerid@odata.bind": f"/systemusers({PAGE_USER})",
-    }
+    expected = {"ownerid@odata.bind": f"/systemusers({PAGE_USER})"}
+    assert client.post("/extract/pdf", headers={"X-MG-User-Id": PAGE_USER}).json() == expected
+    # The review page creates the records through /upload/dataverse/json.
+    assert client.post("/upload/dataverse/json", headers={"X-MG-User-Id": PAGE_USER}).json() == expected
     assert client.post("/other", headers={"X-MG-User-Id": PAGE_USER}).json() == {}

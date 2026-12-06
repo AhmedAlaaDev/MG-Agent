@@ -24,7 +24,7 @@ from app.infrastructure.dataverse.caller import (
     verify_caller,
 )
 
-COVERED_PREFIXES = ("/extract/", "/test/pdf/")
+COVERED_PREFIXES = ("/extract/", "/test/pdf/", "/upload/")
 DEFAULT_RESOURCE_URL = "https://mgc.crm4.dynamics.com"
 
 
