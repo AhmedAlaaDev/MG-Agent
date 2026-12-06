@@ -220,7 +220,8 @@ def test_no_exchange_rate_appears_anywhere_in_an_rcl_sales_response():
 def test_printed_amounts_are_unchanged_by_the_exchange_cell():
     for exchange in ("1.000000", "7.123456"):
         candidate = _data(_pdf_with_exchange(exchange))["salesLineCandidates"][0]
-        assert (candidate["netAmount"], candidate["grossAmount"], candidate["invoiceAmountEGP"]) == ("250.00", "285.00", "285.00")
+        assert (candidate["netAmount"], candidate["grossAmount"]) == ("250.00", "285.00")
+        assert "invoiceAmountEGP" not in candidate
 
 
 # F. Candidate contract ------------------------------------------------------------------
@@ -230,9 +231,10 @@ def test_each_candidate_carries_its_source_identity_and_no_exchange_field():
     candidates = _data(build_far137_pdf(reference_charges()))["salesLineCandidates"]
     keys = set(candidates[0])
     assert {"sourceKey", "sourceInvoiceNumber", "blNumber", "rowNumber", "chargeCode", "currency",
-            "unitPrice", "netAmount", "vatPercentage", "vatAmount", "grossAmount", "invoiceAmountEGP",
+            "unitPrice", "netAmount", "vatPercentage", "vatAmount", "grossAmount",
             "serviceMappingStatus"} <= keys
     assert not any("exch" in key.lower() for key in keys)
+    assert "invoiceAmountEGP" not in keys
     assert candidates[0]["serviceMappingStatus"] == "PENDING_BACKEND_MAPPING"
 
 

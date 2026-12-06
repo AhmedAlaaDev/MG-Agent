@@ -74,9 +74,12 @@ def test_a_mismatch_keeps_its_financial_reason_and_gets_no_backend_blockers(back
     assert "blockers" not in body
 
 
-def test_usd_rows_add_the_currency_gap_because_the_backend_knows_only_egp(backend):
-    # ISOKP2026000687 has USD rows and is reconciled, so the blockers include the currency gap.
-    codes = {blocker["code"] for blocker in _submit("import_SHACB26002949_copy2.pdf").json()["blockers"]}
+def test_usd_rows_add_the_currency_gap_because_the_backend_knows_only_egp():
+    # No USD invoice can reach RECONCILED without the printed rate, so the gap is checked on the candidates directly.
+    codes = {gap["code"] for gap in contract.backend_gaps({
+        "salesLineCandidates": [{"currency": "USD"}],
+        "vatEvidence": {"zeroVatAccepted": False},
+    })}
     assert "CURRENCY_NOT_CONFIGURED" in codes
 
 

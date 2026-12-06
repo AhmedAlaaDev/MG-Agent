@@ -81,7 +81,11 @@ def _reconciled_fixture() -> bytes:
     "name, status, code",
     [
         ("import_SHACB26002949_copy1.pdf", "MISMATCH", "FINANCIAL_RECONCILIATION_FAILED"),
-        ("import_SHACB26002949_copy4.pdf", "MISMATCH", "FINANCIAL_RECONCILIATION_FAILED"),
+        # USD rows against the EGP payable: the printed rate is not used, so the payable is not comparable.
+        ("import_SHACB26002949_copy4.pdf", "UNVERIFIABLE", "FINANCIAL_RECONCILIATION_UNVERIFIABLE"),
+        ("import_SHACB26002949_copy2.pdf", "UNVERIFIABLE", "FINANCIAL_RECONCILIATION_UNVERIFIABLE"),
+        ("export_SOKCB26000292.pdf", "UNVERIFIABLE", "FINANCIAL_RECONCILIATION_UNVERIFIABLE"),
+        ("export_SOKCB26000292_copy1.pdf", "UNVERIFIABLE", "FINANCIAL_RECONCILIATION_UNVERIFIABLE"),
         # Printed VAT 218.13 is in EGP while the row VAT is in USD: not comparable, so unverifiable.
         ("import_SHACB26002949.pdf", "UNVERIFIABLE", "FINANCIAL_RECONCILIATION_UNVERIFIABLE"),
     ],
@@ -218,14 +222,11 @@ def test_a_backend_refusal_is_passed_through_with_its_status(monkeypatch):
 @pytest.mark.parametrize(
     "name",
     [
-        "export_SOKCB26000292_copy1.pdf",
-        "export_SOKCB26000292.pdf",
         "export_SOKCB2600292_copy2.pdf",
-        "import_SHACB26002949_copy2.pdf",
     ],
 )
 def test_a_reconciled_real_invoice_is_forwarded_once_with_the_adapter_body(backend, name):
-    # These four invoices print 0.00 VAT with blank row VAT and pass the approved zero-VAT rule.
+    # This EGP invoice prints 0.00 VAT with blank row VAT and passes the approved zero-VAT rule.
     data = (REAL / name).read_bytes()
     response = _submit(data)
     assert response.status_code == 201, response.text

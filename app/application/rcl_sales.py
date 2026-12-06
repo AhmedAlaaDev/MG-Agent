@@ -1,8 +1,9 @@
 """RCL Sales: the extraction result, one Sales Line Candidate per physical charge row, and the backend payload.
 
-The printed `Exch. Rate` is ignored everywhere in this module. It is not read for any amount, not
-used in reconciliation or eligibility, and not written to any candidate or to the backend payload.
-The generic parser still reads the column for legacy endpoints; this module drops it.
+The printed `Exch. Rate` and the EGP amounts printed beside it are ignored everywhere in this module.
+They are not read for any amount, not used in reconciliation or eligibility, and not written to any
+candidate or to the backend payload. The generic parser still reads the columns for legacy endpoints;
+this module drops them.
 
 Pure functions only. No I/O, no outbound calls, no Dataverse or NestJS imports.
 """
@@ -141,7 +142,6 @@ def _line_amounts(charge: dict[str, Any]) -> SalesLineAmounts:
         vat_percentage=_dec(charge.get("vatPercentage")),
         vat_amount=_dec(charge.get("vatAmount")),
         amount_after_tax=_dec(charge.get("amountAfterTax")),
-        invoice_amount_egp=_dec(charge.get("invoiceAmountEGP")),
     )
 
 
@@ -203,6 +203,5 @@ def _candidate(
         "vatPercentage": charge.get("vatPercentage"),
         "vatAmount": charge.get("vatAmount"),
         "grossAmount": charge.get("amountAfterTax"),
-        "invoiceAmountEGP": charge.get("invoiceAmountEGP"),
         "serviceMappingStatus": SERVICE_MAPPING_PENDING,
     }

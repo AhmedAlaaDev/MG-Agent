@@ -34,7 +34,7 @@ _ZERO = Decimal("0")
 
 @dataclass(frozen=True)
 class SalesLineAmounts:
-    """Printed amounts of one physical charge row. The Exch. Rate column is deliberately absent."""
+    """Printed amounts of one physical charge row. The Exch. Rate column and the EGP amount derived from it are deliberately absent."""
 
     row_number: int
     currency: Optional[str]
@@ -44,7 +44,6 @@ class SalesLineAmounts:
     vat_percentage: Optional[Decimal]
     vat_amount: Optional[Decimal]
     amount_after_tax: Optional[Decimal]
-    invoice_amount_egp: Optional[Decimal]
 
 
 @dataclass(frozen=True)
@@ -325,15 +324,21 @@ def _transaction_total(lines: Sequence[SalesLineAmounts], totals: SalesTotals) -
 
 
 def _total_payable(lines: Sequence[SalesLineAmounts], totals: SalesTotals) -> SalesCheck:
+    """The printed payable is in EGP. Rows in another currency would need the printed exchange rate, which is never used."""
     if totals.total_payable is None:
         return _unverifiable("total.payable", "TOTAL_NOT_PRINTED", "Printed total payable is blank",
                              None, "total_payable", PAYABLE_CURRENCY)
-    if any(line.invoice_amount_egp is None for line in lines):
+    if any(line.currency != PAYABLE_CURRENCY for line in lines):
+        return _not_comparable(
+            "total.payable", "Rows are not all in EGP; they are not converted, so the printed payable is not checked",
+            None, "total_payable", PAYABLE_CURRENCY,
+        )
+    if any(line.amount_after_tax is None for line in lines):
         return _unverifiable("total.payable", "AMOUNT_NOT_VERIFIABLE",
-                             "Total payable cannot be summed: a row has no printed EGP amount",
+                             "Total payable cannot be summed: a row has no printed gross amount",
                              None, "total_payable", PAYABLE_CURRENCY)
-    expected = sum((_money(line.invoice_amount_egp) for line in lines), Decimal(0))
-    return _compare("total.payable", "TOTAL_PAYABLE_MISMATCH", "Sum of printed row EGP amounts",
+    expected = sum((_money(line.amount_after_tax) for line in lines), Decimal(0))
+    return _compare("total.payable", "TOTAL_PAYABLE_MISMATCH", "Sum of row gross amounts in EGP",
                     None, "total_payable", PAYABLE_CURRENCY, _money(expected), _money(totals.total_payable))
 
 

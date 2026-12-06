@@ -141,10 +141,11 @@ def test_legacy_parse_and_canonical_extract_produce_the_same_business_data(golde
     assert legacy["invoice"]["number"] == canonical["invoice"]["number"] == golden.invoice
     assert legacy["shipment"]["blNumber"] == canonical["shipment"]["blNumber"] == golden.bl
     assert legacy["customer"]["name"] == canonical["customer"]["name"] == golden.customer
+    # The printed EGP column is not compared: the sales route never uses it.
     legacy_rows = [(c["chargeCode"], c["currency"], c["unitRate"], c["amountBeforeTax"], c["vatAmount"],
-                    c["amountAfterTax"], c["invoiceAmountEGP"]) for c in legacy["charges"]]
+                    c["amountAfterTax"]) for c in legacy["charges"]]
     canonical_rows = [(c["chargeCode"], c["currency"], c["unitPrice"], c["netAmount"], c["vatAmount"],
-                       c["grossAmount"], c["invoiceAmountEGP"]) for c in canonical["salesLineCandidates"]]
+                       c["grossAmount"]) for c in canonical["salesLineCandidates"]]
     assert legacy_rows == canonical_rows
     assert legacy["totals"]["totalPayable"] == canonical["totals"]["totalPayable"] == golden.payable
 
@@ -270,7 +271,6 @@ def test_the_canonical_candidates_for_the_eight_invoices_keep_their_printed_valu
         data = _post(CANONICAL_EXTRACT, golden.file, _real(golden.file)).json()["data"]
         for candidate, line in zip(data["salesLineCandidates"], golden.lines):
             assert (candidate["rowNumber"], candidate["chargeCode"], candidate["currency"],
-                    candidate["unitPrice"], candidate["netAmount"], candidate["grossAmount"],
-                    candidate["invoiceAmountEGP"]) == (line.row, line.code, line.currency, line.rate,
-                                                       line.net, line.gross, line.egp)
+                    candidate["unitPrice"], candidate["netAmount"], candidate["grossAmount"]) == (
+                line.row, line.code, line.currency, line.rate, line.net, line.gross)
 
