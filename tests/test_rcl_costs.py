@@ -15,6 +15,7 @@ import requests
 from fastapi.testclient import TestClient
 
 from app.api.routers import rcl_costs as costs_router
+from app.core.config import settings
 from app.domain.rules import rcl_cost_financials as financials
 from app.infrastructure.pdf.parsers.dp_world_cost_parser import (
     CostParseError,
@@ -83,6 +84,17 @@ def _post(files: list, headers=None):
         files=[("file", (path.name, path.read_bytes(), "application/pdf")) for path in files],
         headers=headers if headers is not None else AUTH,
     )
+
+
+def test_a_batch_over_the_total_byte_limit_is_refused_for_the_whole_request(monkeypatch):
+    monkeypatch.setattr(settings, "rcl_batch_max_total_bytes", 5)
+    response = client.post(
+        "/api/rcl-costs/extract",
+        files=[("file", ("x.pdf", b"%PDF-1.4 x", "application/pdf"))] * 2,
+        headers=AUTH,
+    )
+    assert response.status_code == 413
+    assert response.json()["error"]["code"] == "BATCH_TOO_LARGE"
 
 
 # --- financial rules (pure) ---------------------------------------------------------------------------------------

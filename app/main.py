@@ -6,6 +6,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.caller_identity import DataverseCallerMiddleware
+from app.api.rcl_openapi import install_rcl_openapi
 from app.api.rcl_upload_guard import RclUploadGuard
 from app.api.request_logging import RequestLoggingMiddleware
 from app.api.routers import audit, dynamics, extract, health, invoices, observability, rcl_costs, rcl_invoices, rcl_sales, tariffs, ui, vendor_invoices
@@ -71,3 +72,5 @@ app.include_router(rcl_sales.router)
 app.include_router(rcl_sales.legacy_router)
 app.include_router(rcl_costs.router)
 app.include_router(tariffs.router)
+
+install_rcl_openapi(app)

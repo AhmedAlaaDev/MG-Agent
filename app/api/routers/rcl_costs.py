@@ -101,7 +101,17 @@ async def extract_rcl_costs(
             return await extract_cost_in_pool(data)
 
     reads = [await _read(upload) for upload in uploads]
-    outcomes = await asyncio.gather(*(parse(data) if data is not None else _none() for data, _ in reads))
+    total = sum(len(data) for data, _ in reads if data is not None)
+    if total > settings.rcl_batch_max_total_bytes:
+        # The same whole-request refusal as RCL Sales. Nothing is parsed.
+        return JSONResponse(
+            status_code=413,
+            content={"success": False, "error": _error(
+                "BATCH_TOO_LARGE",
+                f"The PDFs in one request may total at most {settings.rcl_batch_max_total_bytes} bytes.",
+            )},
+        )
+    outcomes =await asyncio.gather(*(parse(data) if data is not None else _none() for data, _ in reads))
 
     files: list[dict[str, Any]] = []
     occurrences: list[dict[str, Any]] = []

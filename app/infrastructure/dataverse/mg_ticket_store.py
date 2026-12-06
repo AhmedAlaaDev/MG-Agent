@@ -19,6 +19,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import requests
+
 TICKET_SELECT = "mesco_apiticketid,createdon,statecode,statuscode"
 TICKET_EXPAND = "createdby($select=systemuserid,applicationid,isintegrationuser,isdisabled,azureactivedirectoryobjectid)"
 USER_SELECT = "systemuserid,isdisabled,applicationid,isintegrationuser,azureactivedirectoryobjectid,domainname"
@@ -42,6 +44,11 @@ def _client():
 def _get_json(path: str) -> dict[str, Any] | None:
     try:
         response = _client().get(path, timeout=REQUEST_TIMEOUT_SECONDS)
+    except requests.HTTPError as exc:
+        # The Dataverse client raises for a 4xx answer. A 404 is a missing record, not an outage.
+        if exc.response is not None and exc.response.status_code == 404:
+            return None
+        raise TicketStoreUnavailable("Dataverse refused the lookup.") from exc
     except Exception as exc:  # network, configuration or credential failure
         raise TicketStoreUnavailable("Dataverse could not be asked.") from exc
     if response.status_code == 404:
