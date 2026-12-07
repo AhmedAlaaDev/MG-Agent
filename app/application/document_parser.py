@@ -25,6 +25,8 @@ from app.infrastructure.pdf.parsers.pdf_multi_bl import (
     detect_multi_bl_candidate,
     split_pdf_pages,
 )
+from app.application.amass_multi_bl import extract_amass_multi_bl_records
+from app.infrastructure.pdf.parsers.pdf_amass_multi_bl import detect_amass_multi_bl
 from app.application.pdf_deterministic_registry import best_deterministic_parse
 from app.application.record_reconciliation import dedupe_records_by_bl, merge_record_fields
 from app.domain.rules.validator import validate_and_correct
@@ -310,8 +312,24 @@ def parse_document_intelligently(
         canonical = extract_isaly_draft_records(raw_text)
     if not canonical and multi_expected:
         canonical = detect_and_extract_multi_bl_records(raw_text)
+    amass_groups = None if (canonical or uses_puter()) else detect_amass_multi_bl(raw_text)
 
-    if canonical and len(canonical) >= 2:
+    if amass_groups:
+        # One call per B/L in parallel. The deterministic single-master parser is not consulted: it reads the
+        # whole file as one B/L and would overwrite the first one.
+        azure_records, azure_warnings = extract_amass_multi_bl_records(amass_groups, raw_text, quality)
+        quality.update(
+            {
+                "parser_mode": "multi_bl_parallel",
+                "llm_attempted": True,
+                "azure_attempted": True,
+                "canonical_bl_count": len(amass_groups),
+            }
+        )
+        document_layout = "multi_bl_pages"
+        azure_records = dedupe_records_by_bl(azure_records)
+        method = f"{llm_extraction_prefix()}_intelligent"
+    elif canonical and len(canonical) >= 2:
         quality["parser_mode"] = (
             "isaly_draft_page_anchored" if isaly_expected else "multi_bl_page_anchored"
         )
@@ -374,6 +392,10 @@ def parse_document_intelligently(
                     quality["puter_url"] = "/puter"
 
         deterministic = best_deterministic_parse(raw_text, filename=filename)
+        if deterministic and deterministic.parser == "pdf_standard_master_bl" and len(azure_records) > 1:
+            # The model found several B/Ls; this parser reads the file as one master B/L and would overwrite the first.
+            quality["deterministic_skipped"] = "single_master_parser_on_multi_bl_file"
+            deterministic = None
         fallback_records = deterministic.reconciliation_records() if deterministic else []
         force_special_fallback = bool(deterministic)
         if deterministic:

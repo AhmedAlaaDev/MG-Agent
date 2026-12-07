@@ -102,6 +102,11 @@ def page_owner(user_id: Optional[str]) -> Iterator[None]:
         _page_owner.reset(token)
 
 
+def current_page_owner() -> Optional[str]:
+    """The page user's id for this request, or None."""
+    return _page_owner.get()
+
+
 def owner_bind_for(url: str) -> Dict[str, str]:
     """The Owner bind to add to a create on `url`, or nothing when there is no page user."""
     user_id = _page_owner.get()

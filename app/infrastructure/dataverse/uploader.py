@@ -67,7 +67,9 @@ import re
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from app.infrastructure.dataverse.client_service import DataverseClientService, RetryConfig
+from app.infrastructure.dataverse.caller import current_page_owner
 from app.infrastructure.dataverse.field_limits import limit_for as _registry_limit_for
+from app.infrastructure.dataverse.uploader_team import alternative_consignees, hide_consignee_default, uploader_team_names
 from app.infrastructure.dataverse.metadata import is_option_set_field, resolve_option_value
 from app.application.crm_output_formatter import (
     ensure_stc_cargo_description,
@@ -3576,6 +3578,8 @@ def upload_crm_json(
     # ------------------------------------------------------------------
     # 2. House operations  (linked to master via mesco_Operation lookup)
     # ------------------------------------------------------------------
+    # Hidden houses of one upload alternate MESCO/EURO from a random start.
+    hidden_alternatives = iter(alternative_consignees(len(houses)))
     for idx, house in enumerate(houses):
         house_clean = _clean_odata_meta(house)
         house_clean = _strip_null(house_clean)
@@ -3583,6 +3587,8 @@ def upload_crm_json(
         house_clean.pop("mesco_Container_mesco_houses", None)
         house_clean.pop("mesco_Cargo_HouseOperation_mesco_Operation", None)
         house_clean.pop("mesco_Operation", None)
+        # The reviewer's own Hide Consignee / alternative choice for this house (not a Dataverse column).
+        reporting_reviewed = house_clean.pop("_reporting_reviewed", None) is True
 
         # Inject the parent master link as a pre-built bind key so the
         # preprocessor passes it straight through (pass 1) without trying to
@@ -3608,6 +3614,16 @@ def upload_crm_json(
             master_id=master_id,
             deduplicate=deduplicate,
         )
+        # New LCL houses start with Hide Consignee set from the uploader's team. OFF is the payload
+        # default already, so only ON needs a write; a reused house keeps what it has.
+        if not reporting_reviewed and not house_reused and hide_consignee_default(
+            house_fields.get("mesco_loadtype", payload.get("mesco_loadtype")),
+            uploader_team_names(client, current_page_owner()),
+        ):
+            _update_entity(client, _ENTITY, house_id, {
+                "mesco_hideconsignee": True,
+                "mesco_alternativeconsignee": next(hidden_alternatives),
+            })
 
         result["houses"].append({
             "index":  idx,

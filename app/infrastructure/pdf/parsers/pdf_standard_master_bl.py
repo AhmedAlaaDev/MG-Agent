@@ -12,6 +12,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.domain.rules.validator import extract_acid_regex, extract_bl_number_regex, is_likely_bl_number
+from app.infrastructure.pdf.parsers.pdf_amass_multi_bl import detect_amass_multi_bl
 
 
 _MASTER_BL_TOKEN_RE = re.compile(r"\b(?=[A-Z0-9-]{5,25}\b)(?=[A-Z0-9-]*\d)[A-Z]{2,8}[A-Z0-9-]*\b", re.I)
@@ -771,6 +772,8 @@ def is_standard_master_bl(text: str) -> bool:
         return False
     if re.search(r"\b(?:MANIFEST|DEBIT\s+NOTE|SEA\s+WAY\s*BILL|SEA\s+WAYBILL)\b", upper):
         return False
+    if detect_amass_multi_bl(text):
+        return False  # several house B/Ls in one file: read per B/L, not as one master
     return bool(_extract_master_bl(text))
 
 
