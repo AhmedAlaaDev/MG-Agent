@@ -510,6 +510,25 @@ def _invoice_source_key(item: Dict[str, Any]) -> Optional[str]:
 
 _INVOICE_LINE_TOKEN_PREFIX = "[invoice-line:"
 
+# Dataverse can answer 404/412 for a record created a moment ago (the operation container) and
+# 429/5xx under load. A cost line that hits one of these is safe to send again.
+_RETRYABLE_COST_LINE_STATUSES = {404, 409, 412, 429, 500, 502, 503, 504}
+_COST_LINE_RETRY_DELAYS = (1.0, 2.0, 4.0)
+
+
+def _post_cost_line(client: Any, payload: Dict[str, Any]) -> Any:
+    """Create one cost line, sending it again when Dataverse answers with a transient error."""
+    response = client.post("xollsp_quotecostlines", json=payload)
+    for delay in _COST_LINE_RETRY_DELAYS:
+        if response.status_code not in _RETRYABLE_COST_LINE_STATUSES:
+            break
+        logger.warning(
+            "Cost line '%s' returned %s; retrying in %.0fs", payload.get("xollsp_name"), response.status_code, delay
+        )
+        time.sleep(delay)
+        response = client.post("xollsp_quotecostlines", json=payload)
+    return response
+
 
 def _invoice_line_token(item: Dict[str, Any]) -> Optional[str]:
     """Durable identity of a reviewed charge, written into its cost line comments.
@@ -1865,7 +1884,7 @@ async def _extract_invoice_once(
                             "id": existing_cost_line_id,
                         })
                     else:
-                        post_resp = client.post("xollsp_quotecostlines", json=payload)
+                        post_resp = _post_cost_line(client, payload)
                         if post_resp.status_code in (200, 201):
                             created_body = post_resp.json()
                             created_body.setdefault("success", True)

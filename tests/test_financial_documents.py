@@ -484,3 +484,34 @@ def test_saco_vendor_tax_number_comes_from_the_dated_registration_line():
 
     assert identity["vendor_vat_number"] == "297923900"
     assert identity["invoice_date"] == "02-12-2026"
+
+
+def test_cost_line_post_is_sent_again_after_a_transient_dataverse_error(monkeypatch):
+    from app.api.routers import invoices
+
+    class Response:
+        def __init__(self, status_code):
+            self.status_code = status_code
+
+    class Client:
+        def __init__(self, statuses):
+            self.statuses = list(statuses)
+            self.calls = 0
+
+        def post(self, url, json=None):
+            self.calls += 1
+            return Response(self.statuses.pop(0))
+
+    monkeypatch.setattr(invoices.time, "sleep", lambda _seconds: None)
+
+    flaky = Client([404, 412, 201])
+    assert invoices._post_cost_line(flaky, {"xollsp_name": "OCEAN FREIGHT"}).status_code == 201
+    assert flaky.calls == 3
+
+    rejected = Client([400])
+    assert invoices._post_cost_line(rejected, {"xollsp_name": "OCEAN FREIGHT"}).status_code == 400
+    assert rejected.calls == 1
+
+    always_down = Client([503, 503, 503, 503])
+    assert invoices._post_cost_line(always_down, {"xollsp_name": "OCEAN FREIGHT"}).status_code == 503
+    assert always_down.calls == 4
