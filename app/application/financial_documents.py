@@ -340,7 +340,10 @@ def _is_saco_container_token(token: str) -> bool:
 def _saco_identity(raw: Dict[str, Any], joined: str) -> Dict[str, Any]:
     lines = raw["lines"]
     reference = raw.get("reference") or _SACO_REFERENCE_RE.search(joined)
-    tax = re.search(r"\b(\d{9})\b", joined)
+    # The tax registration shares its line with the invoice date; OCR can glue digits onto the
+    # phone number above it, so a 9-digit number elsewhere is only a fallback.
+    dated_lines = "\n".join(line for line in lines if re.search(r"\b\d{2}-\d{2}-\d{4}\b", line))
+    tax = re.search(r"\b(\d{9})\b", dated_lines) or re.search(r"\b(\d{9})\b", joined)
     registration_line = next((line for line in lines if tax and tax.group(1) in line), "")
     date = re.search(r"\b(\d{2}-\d{2}-\d{4})\b", registration_line)
     container = _saco_container(joined)

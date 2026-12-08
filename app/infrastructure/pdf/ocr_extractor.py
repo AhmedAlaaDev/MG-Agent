@@ -16,7 +16,8 @@ _HEADER_END_FRACTION = 0.28
 _BODY_START_FRACTION = 0.22
 _SPARSE_OCR_WORD_THRESHOLD = 40
 _SPARSE_OCR_CONFIDENCE_THRESHOLD = 45
-_OCR_PAGE_WORKERS = 4
+# Production runs on 2 CPUs; more Tesseract processes only add memory and context switches.
+_OCR_PAGE_WORKERS = 2
 
 
 if settings.tesseract_cmd:
@@ -37,6 +38,7 @@ class OcrPageResult:
     text: str
     word_count: int
     average_confidence: float
+    rotated: bool = False
 
 
 @dataclass
@@ -181,9 +183,9 @@ def _best_ocr_orientation(image: Image.Image) -> Tuple[Image.Image, OcrPassResul
 
 
 def ocr_page(image: Image.Image, page_no: int) -> OcrPageResult:
-    processed = preprocess_for_ocr(image)
+    upright = preprocess_for_ocr(image)
 
-    processed, orientation_pass = _best_ocr_orientation(processed)
+    processed, orientation_pass = _best_ocr_orientation(upright)
 
     full_page_pass = _ocr_pass(processed, psm=4)
     full_text_11 = ""
@@ -222,6 +224,7 @@ def ocr_page(image: Image.Image, page_no: int) -> OcrPageResult:
         text=normalize_text(merged),
         word_count=word_count,
         average_confidence=avg_conf,
+        rotated=processed is not upright,
     )
 
 
@@ -243,5 +246,6 @@ def ocr_pdf(pdf_bytes: bytes, dpi: Optional[int] = None) -> Dict[str, Any]:
             "page_count": len(results),
             "average_confidence": avg,
             "total_word_count": sum(r.word_count for r in results),
+            "rotated_pages": [r.page for r in results if r.rotated],
         },
     }

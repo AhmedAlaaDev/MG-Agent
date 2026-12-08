@@ -9,7 +9,7 @@ import os
 import re
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -125,6 +125,11 @@ _FINANCIAL_REVIEW_STORED_LIMIT = 100
 # (cpus: 2.0 in docker-compose.production.yml). Gemini and Dynamics waits
 # stay outside this pool, so many reviews make progress at once.
 _REVIEW_CPU_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="invoice-review-cpu")
+# Gemini page reads wait on the network, not the CPU, so they share a wider pool across uploads.
+_REVIEW_AI_POOL = ThreadPoolExecutor(max_workers=16, thread_name_prefix="invoice-review-ai")
+# A scanned upload larger than this is not read page by page ahead of OCR.
+_PREFETCH_PAGE_LIMIT = 40
+_SCANNED_INVOICE_PROMPT = "Scanned financial invoice. Extract its printed header, vendor tax registration, every charge, currency, subtotal, tax, and payable total."
 # Dynamics operation searches run at once per review.
 _OPERATION_MATCH_WIDTH = 4
 
@@ -1039,6 +1044,7 @@ async def extract_invoice_documents(
     request_started = time.perf_counter()
     # Dynamics reference data does not depend on the upload, so it loads while OCR and AI run.
     references_task = asyncio.create_task(_load_review_references())
+    prefetched_pages: Dict[int, "Future[Dict[str, Any]]"] = {}
     try:
         file_bytes = await file.read()
         filename = file.filename or "upload.pdf"
@@ -1050,6 +1056,8 @@ async def extract_invoice_documents(
             _mark_review_stage(job, "reading_text")
             return extract_document_text_professionally(file_bytes, filename, ocr_dpi=INVOICE_REVIEW_OCR_DPI)
 
+        # Gemini reads each scanned page from the page image alone, so it starts while OCR finds the boundaries.
+        prefetched_pages = _prefetch_scanned_page_reads(file_bytes, filename)
         ocr_started = time.perf_counter()
         progress_logger.info("Invoice review OCR started")
         extracted = await asyncio.get_running_loop().run_in_executor(_REVIEW_CPU_POOL, read_text)
@@ -1102,6 +1110,8 @@ async def extract_invoice_documents(
                 file_bytes,
                 filename,
                 extraction_method=extracted.get("method") or "",
+                rotated_pages=set(((extracted.get("quality") or {}).get("ocr_summary") or {}).get("rotated_pages") or []),
+                prefetched_pages=prefetched_pages,
             )
             progress_logger.info("Invoice review per-document AI enrichment finished: method=%s seconds=%.1f", method, time.perf_counter() - ai_started)
 
@@ -1137,6 +1147,45 @@ async def extract_invoice_documents(
         references_task.cancel()
         logger.exception("Invoice review failed after %.1fs", time.perf_counter() - request_started)
         return FinancialDocumentsResponse(success=False, error=str(exc))
+    finally:
+        # Pages that belong to a multi-page document were read again together; drop any read not yet started.
+        for future in prefetched_pages.values():
+            future.cancel()
+
+
+def _prefetch_scanned_page_reads(file_bytes: bytes, filename: str) -> Dict[int, "Future[Dict[str, Any]]"]:
+    """Start one Gemini read per page of a scanned PDF; pages of a multi-page document are read again together."""
+    import fitz
+
+    if not filename.lower().endswith(".pdf"):
+        return {}
+    try:
+        pdf = fitz.open(stream=file_bytes, filetype="pdf")
+    except Exception:
+        return {}
+    try:
+        if len(pdf) > _PREFETCH_PAGE_LIMIT or any(page.get_text().strip() for page in pdf):
+            return {}
+        page_count = len(pdf)
+    finally:
+        pdf.close()
+    return {
+        page_number: _REVIEW_AI_POOL.submit(_read_scanned_pages, file_bytes, [page_number], filename)
+        for page_number in range(1, page_count + 1)
+    }
+
+
+def _read_scanned_pages(file_bytes: bytes, page_numbers: List[int], filename: str) -> Dict[str, Any]:
+    from app.infrastructure.ai.ai_extractor import extract_invoice_with_llm
+
+    page_bytes = _pdf_page_subset(file_bytes, page_numbers)
+    started = time.perf_counter()
+    progress_logger.info("Invoice review Gemini extraction started: pages=%s", page_numbers)
+    result = extract_invoice_with_llm(
+        _SCANNED_INVOICE_PROMPT, file_bytes=page_bytes, filename=filename, thinking_budget=INVOICE_REVIEW_THINKING_BUDGET
+    )
+    progress_logger.info("Invoice review Gemini extraction finished: pages=%s seconds=%.1f", page_numbers, time.perf_counter() - started)
+    return result
 
 
 async def _load_review_references() -> _ReviewReferences:
@@ -1244,6 +1293,8 @@ def _enrich_financial_documents(
     file_bytes: bytes,
     filename: str,
     extraction_method: str,
+    rotated_pages: Optional[set[int]] = None,
+    prefetched_pages: Optional[Dict[int, "Future[Dict[str, Any]]"]] = None,
 ) -> str:
     method = "deterministic"
     scan_only = extraction_method == "ocr"
@@ -1254,7 +1305,14 @@ def _enrich_financial_documents(
     ]
     with ThreadPoolExecutor(max_workers=max(1, min(len(documents_to_enrich), INVOICE_REVIEW_AI_WORKERS))) as executor:
         futures = [
-            executor.submit(_enrich_single_financial_document, document, file_bytes, filename)
+            executor.submit(
+                _enrich_single_financial_document,
+                document,
+                file_bytes,
+                filename,
+                rotated_pages or set(),
+                prefetched_pages or {},
+            )
             for document in documents_to_enrich
         ]
         if any(future.result() for future in as_completed(futures)):
@@ -1266,9 +1324,11 @@ def _enrich_single_financial_document(
     document: Dict[str, Any],
     file_bytes: bytes,
     filename: str,
+    rotated_pages: set[int],
+    prefetched_pages: Dict[int, "Future[Dict[str, Any]]"],
 ) -> bool:
     try:
-        _enrich_scanned_document(document, file_bytes, filename)
+        _enrich_scanned_document(document, file_bytes, filename, rotated_pages, prefetched_pages)
         return True
     except Exception as ai_exc:
         logger.warning("AI enrichment failed for source pages %s: %s", document["source_pages"], ai_exc)
@@ -1276,31 +1336,33 @@ def _enrich_single_financial_document(
         return False
 
 
-def _enrich_scanned_document(document: Dict[str, Any], file_bytes: bytes, filename: str) -> None:
-    from app.infrastructure.ai.ai_extractor import extract_invoice_with_llm, normalize_invoice_result
+def _enrich_scanned_document(
+    document: Dict[str, Any],
+    file_bytes: bytes,
+    filename: str,
+    rotated_pages: set[int],
+    prefetched_pages: Dict[int, "Future[Dict[str, Any]]"],
+) -> None:
+    from app.infrastructure.ai.ai_extractor import normalize_invoice_result
 
-    page_bytes = _pdf_page_subset(file_bytes, document["source_pages"])
-    prompt_text = "Scanned financial invoice. Extract its printed header, vendor tax registration, every charge, currency, subtotal, tax, and payable total."
-    ai_started = time.perf_counter()
-    progress_logger.info("Invoice review Gemini extraction started: pages=%s", document["source_pages"])
-    ai_result = extract_invoice_with_llm(
-        prompt_text, file_bytes=page_bytes, filename=filename, thinking_budget=INVOICE_REVIEW_THINKING_BUDGET
-    )
-    progress_logger.info("Invoice review Gemini extraction finished: pages=%s seconds=%.1f", document["source_pages"], time.perf_counter() - ai_started)
-    ai_result = normalize_invoice_result(ai_result, prompt_text, filename=filename, file_bytes=page_bytes)
+    source_pages = document["source_pages"]
+    page_bytes = _pdf_page_subset(file_bytes, source_pages)
+    prefetched = prefetched_pages.get(source_pages[0]) if len(source_pages) == 1 else None
+    ai_result = prefetched.result() if prefetched else _read_scanned_pages(file_bytes, source_pages, filename)
+    ai_result = normalize_invoice_result(ai_result, _SCANNED_INVOICE_PROMPT, filename=filename, file_bytes=page_bytes)
     ai_document = document_from_invoice_result(ai_result, len(document["source_pages"]))
     _merge_financial_ai_result(document, ai_document)
     if any(re.search(r"[\u0600-\u06FF]", charge.get("description", "")) for charge in document["charges"]):
         progress_logger.info("Invoice review Arabic charge labels started: pages=%s", document["source_pages"])
         labels_started = time.perf_counter()
-        _enrich_arabic_charge_labels(document, page_bytes)
+        _enrich_arabic_charge_labels(document, page_bytes, document["source_pages"][0] in rotated_pages)
         progress_logger.info("Invoice review Arabic charge labels finished: pages=%s seconds=%.1f", document["source_pages"], time.perf_counter() - labels_started)
 
 
-def _enrich_arabic_charge_labels(document: Dict[str, Any], page_bytes: bytes) -> None:
+def _enrich_arabic_charge_labels(document: Dict[str, Any], page_bytes: bytes, rotated: bool) -> None:
     from app.infrastructure.ai.ai_extractor import extract_invoice_with_llm
 
-    image_bytes = _REVIEW_CPU_POOL.submit(_invoice_table_image, page_bytes).result()
+    image_bytes = _REVIEW_CPU_POOL.submit(_invoice_table_image, page_bytes, rotated).result()
     prompt_text = "Transcribe every charge description in this enlarged invoice table exactly in Arabic and translate it literally into English. Return the printed amount and currency for each row. Do not infer charges from context."
     result = extract_invoice_with_llm(
         prompt_text,
@@ -1316,18 +1378,18 @@ def _enrich_arabic_charge_labels(document: Dict[str, Any], page_bytes: bytes) ->
             matching[0]["description"] = description
 
 
-def _invoice_table_image(page_bytes: bytes) -> bytes:
+def _invoice_table_image(page_bytes: bytes, rotated: bool) -> bytes:
     from io import BytesIO
 
-    table = _crop_invoice_table(_render_upright_invoice_page(page_bytes))
+    table = _crop_invoice_table(_render_upright_invoice_page(page_bytes, rotated))
     output = BytesIO()
     table.save(output, format="PNG")
     return output.getvalue()
 
 
-def _render_upright_invoice_page(page_bytes: bytes) -> Image.Image:
+def _render_upright_invoice_page(page_bytes: bytes, rotated: bool) -> Image.Image:
+    """Render the page upright, reusing the orientation the OCR pass already chose for it."""
     import fitz
-    from app.infrastructure.pdf.ocr_extractor import _best_ocr_orientation
 
     pdf = fitz.open(stream=page_bytes, filetype="pdf")
     try:
@@ -1335,7 +1397,7 @@ def _render_upright_invoice_page(page_bytes: bytes) -> Image.Image:
         image = Image.frombytes("RGB", [pixmap.width, pixmap.height], pixmap.samples)
     finally:
         pdf.close()
-    return _best_ocr_orientation(image)[0]
+    return image.rotate(180, expand=True) if rotated else image
 
 
 def _crop_invoice_table(image: Image.Image) -> Image.Image:

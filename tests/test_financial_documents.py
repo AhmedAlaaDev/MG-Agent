@@ -467,3 +467,20 @@ def test_multi_flow_rejects_extra_digits_and_escapes_quotes():
     quoted = _FakeOperationClient([])
     _resolve_invoice_operation(quoted, "AB'123456", "house")
     assert "''" in quoted.urls[0] or "AB'123456" not in quoted.urls[0]
+
+
+def test_saco_vendor_tax_number_comes_from_the_dated_registration_line():
+    from app.application.financial_documents import _saco_identity
+
+    lines = [
+        "SACO SHIPPING EGYPT",
+        "TEL: (03) 3991050 399105025",
+        "Fax: (03) 3991051 3991051 5",
+        "INV-2026-36863",
+        "2 ball go Uglball 297923900: .wudll Jaruuill ad, 02-12-2026: 4,9 dyaiswngll",
+    ]
+
+    identity = _saco_identity({"lines": lines}, "\n".join(lines))
+
+    assert identity["vendor_vat_number"] == "297923900"
+    assert identity["invoice_date"] == "02-12-2026"
