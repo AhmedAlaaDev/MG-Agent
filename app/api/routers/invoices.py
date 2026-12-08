@@ -57,6 +57,7 @@ from app.infrastructure.spreadsheet.spreadsheet_extractor import extract_documen
 from app.application.financial_documents import (
     document_from_invoice_result,
     extract_financial_documents,
+    fill_missing_payable_currency,
     merge_repeated_charges,
     to_decimal,
     to_invoice_payload,
@@ -1157,6 +1158,7 @@ async def extract_invoice_documents(
 
         for document in documents:
             merge_repeated_charges(document)
+            fill_missing_payable_currency(document)
             printed_currency = _printed_amount_words_currency(raw_text, document.get("source_pages") or [])
             if printed_currency:
                 document["payable_currency"] = printed_currency

@@ -579,3 +579,27 @@ def test_repeated_charges_are_added_into_one_line():
     untouched = {"warnings": [], "charges": [charge("CFS", "1.00"), charge("PSS", "2.00")]}
     merge_repeated_charges(untouched)
     assert len(untouched["charges"]) == 2 and untouched["warnings"] == []
+
+
+def test_payable_currency_falls_back_to_the_single_charge_currency():
+    from app.application.financial_documents import fill_missing_payable_currency
+
+    document = {"payable_currency": None, "charges": [{"original_currency": "USD"}, {"original_currency": "usd"}]}
+    fill_missing_payable_currency(document)
+    assert document["payable_currency"] == "USD"
+
+    mixed = {"payable_currency": None, "charges": [{"original_currency": "USD"}, {"original_currency": "EUR"}]}
+    fill_missing_payable_currency(mixed)
+    assert not mixed["payable_currency"]
+
+    printed = {"payable_currency": "EUR", "charges": [{"original_currency": "USD"}]}
+    fill_missing_payable_currency(printed)
+    assert printed["payable_currency"] == "EUR"
+
+
+def test_cfs_pss_and_refund_map_to_their_dynamics_services():
+    from app.application.invoice_dataverse_mapper import canonical_service_label
+
+    assert canonical_service_label("CFS") == "CFS - Container Freight Station"
+    assert canonical_service_label("PSS") == "PSS- Peak Season Surcharge"
+    assert canonical_service_label("REFUND") == "Refund / Kick Back"

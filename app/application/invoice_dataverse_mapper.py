@@ -95,6 +95,9 @@ LOOKUP_ALIASES: Dict[str, Dict[str, str]] = {
         "PCS": "PCS Port Congestion Surcharges",
         "THC": "THC",
         "LSS": "LSS - Low Sulphur Surcharge",
+        "CFS": "CFS - Container Freight Station",
+        "PSS": "PSS- Peak Season Surcharge",
+        "REFUND": "Refund / Kick Back",
     },
 }
 

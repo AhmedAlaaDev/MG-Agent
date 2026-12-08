@@ -519,6 +519,17 @@ def _sum_amounts(charges: List[Dict[str, Any]], field: str) -> Optional[str]:
     return money_str(sum(amounts, Decimal("0")))
 
 
+def fill_missing_payable_currency(document: Dict[str, Any]) -> None:
+    """Use the currency every charge is printed in when no payable currency was found."""
+    if document.get("payable_currency"):
+        return
+    currencies = {str(c.get("original_currency") or "").upper() for c in document.get("charges") or []} - {""}
+    currency = currencies.pop() if len(currencies) == 1 else str(document.get("ai_currency") or "").upper()
+    if currency:
+        document["payable_currency"] = currency
+        document["currency_source"] = "currency printed on every charge"
+
+
 def merge_repeated_charges(document: Dict[str, Any]) -> None:
     """Sum charges that repeat the same description into one line, in place.
 
