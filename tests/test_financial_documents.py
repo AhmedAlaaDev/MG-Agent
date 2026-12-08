@@ -603,3 +603,52 @@ def test_cfs_pss_and_refund_map_to_their_dynamics_services():
     assert canonical_service_label("CFS") == "CFS - Container Freight Station"
     assert canonical_service_label("PSS") == "PSS- Peak Season Surcharge"
     assert canonical_service_label("REFUND") == "Refund / Kick Back"
+
+
+class _RouteResponse:
+    def __init__(self, status_code, body):
+        self.status_code = status_code
+        self._body = body
+
+    def json(self):
+        return self._body
+
+
+class _RouteClient:
+    def __init__(self, operations):
+        self.operations = operations
+        self.requests = []
+
+    def get(self, url):
+        self.requests.append(url)
+        key = url.split("(")[1].split(")")[0]
+        row = self.operations.get(key)
+        return _RouteResponse(200, row) if row else _RouteResponse(404, {})
+
+
+def test_operation_destination_comes_from_the_master_when_the_house_has_none():
+    from app.api.routers.invoices import _operation_route_ends
+
+    client = _RouteClient({"master": {"_mesco_origin_value": "shenzhen", "_mesco_destination_value": "alex"}})
+    house = {"_mesco_origin_value": "shenzhen", "_mesco_destination_value": None, "_mesco_operation_value": "master"}
+    assert _operation_route_ends(client, house) == ("shenzhen", "alex")
+
+    complete = {"_mesco_origin_value": "a", "_mesco_destination_value": "b", "_mesco_operation_value": "master"}
+    client.requests.clear()
+    assert _operation_route_ends(client, complete) == ("a", "b")
+    assert client.requests == []
+
+    orphan = {"_mesco_origin_value": "a", "_mesco_destination_value": None}
+    assert _operation_route_ends(client, orphan) == ("a", None)
+
+
+def test_sea_freight_without_a_destination_is_refused_with_the_operation_named():
+    import pytest
+    from app.api.routers.invoices import _sea_freight_route_bindings
+
+    services = [{"xollsp_servicedefinitionid": "s1", "xollsp_name": "Sea Freight"}, {"xollsp_servicedefinitionid": "s2", "xollsp_name": "THC"}]
+    bindings = _sea_freight_route_bindings("s1", services, "o", "d", "operation O-1")
+    assert bindings == {"xollsp_From@odata.bind": "/xollsp_addresses(o)", "xollsp_To@odata.bind": "/xollsp_addresses(d)"}
+    assert _sea_freight_route_bindings("s2", services, None, None, "operation O-1") == {}
+    with pytest.raises(ValueError, match=r"Destination on operation O-1"):
+        _sea_freight_route_bindings("s1", services, "o", None, "operation O-1")
