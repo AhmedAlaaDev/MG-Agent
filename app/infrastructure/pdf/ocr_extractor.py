@@ -1,5 +1,6 @@
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -15,6 +16,7 @@ _HEADER_END_FRACTION = 0.28
 _BODY_START_FRACTION = 0.22
 _SPARSE_OCR_WORD_THRESHOLD = 40
 _SPARSE_OCR_CONFIDENCE_THRESHOLD = 45
+_OCR_PAGE_WORKERS = 4
 
 
 if settings.tesseract_cmd:
@@ -228,7 +230,10 @@ def ocr_pdf(pdf_bytes: bytes, dpi: Optional[int] = None) -> Dict[str, Any]:
         pdf_bytes,
         dpi=dpi if dpi is not None else settings.ocr_dpi,
     )
-    results = [ocr_page(img, i) for i, img in enumerate(images, start=1)]
+    # Each page runs its own Tesseract process, so pages are read side by side; map keeps page order.
+    workers = max(1, min(_OCR_PAGE_WORKERS, len(images)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(ocr_page, images, range(1, len(images) + 1)))
     merged = "\n\n".join(f"--- PAGE {r.page} ---\n{r.text}" for r in results)
     avg = round(sum(r.average_confidence for r in results) / len(results), 2) if results else 0.0
     return {

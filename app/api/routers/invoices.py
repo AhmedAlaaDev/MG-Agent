@@ -109,6 +109,10 @@ from app.api.schemas import FinancialDocumentsResponse, InvoiceExtractResponse, 
 router = APIRouter()
 logger = logging.getLogger(__name__)
 INVOICE_REVIEW_OCR_DPI = 200
+# Reading printed fields from one page needs little reasoning; the default thinking made each call ~4x slower.
+INVOICE_REVIEW_THINKING_BUDGET = 1024
+# Scanned invoices are enriched one page group per call, so all of them can run at once.
+INVOICE_REVIEW_AI_WORKERS = 10
 _FINANCIAL_REVIEW_JOBS: Dict[str, Dict[str, Any]] = {}
 _FINANCIAL_REVIEW_TASKS: set[asyncio.Task[None]] = set()
 # The job the current review task belongs to; unset for the synchronous review route.
@@ -1248,7 +1252,7 @@ def _enrich_financial_documents(
         for document in documents
         if scan_only or _financial_document_needs_ai(document)
     ]
-    with ThreadPoolExecutor(max_workers=3) as executor:
+    with ThreadPoolExecutor(max_workers=max(1, min(len(documents_to_enrich), INVOICE_REVIEW_AI_WORKERS))) as executor:
         futures = [
             executor.submit(_enrich_single_financial_document, document, file_bytes, filename)
             for document in documents_to_enrich
@@ -1279,7 +1283,9 @@ def _enrich_scanned_document(document: Dict[str, Any], file_bytes: bytes, filena
     prompt_text = "Scanned financial invoice. Extract its printed header, vendor tax registration, every charge, currency, subtotal, tax, and payable total."
     ai_started = time.perf_counter()
     progress_logger.info("Invoice review Gemini extraction started: pages=%s", document["source_pages"])
-    ai_result = extract_invoice_with_llm(prompt_text, file_bytes=page_bytes, filename=filename)
+    ai_result = extract_invoice_with_llm(
+        prompt_text, file_bytes=page_bytes, filename=filename, thinking_budget=INVOICE_REVIEW_THINKING_BUDGET
+    )
     progress_logger.info("Invoice review Gemini extraction finished: pages=%s seconds=%.1f", document["source_pages"], time.perf_counter() - ai_started)
     ai_result = normalize_invoice_result(ai_result, prompt_text, filename=filename, file_bytes=page_bytes)
     ai_document = document_from_invoice_result(ai_result, len(document["source_pages"]))
@@ -1296,7 +1302,12 @@ def _enrich_arabic_charge_labels(document: Dict[str, Any], page_bytes: bytes) ->
 
     image_bytes = _REVIEW_CPU_POOL.submit(_invoice_table_image, page_bytes).result()
     prompt_text = "Transcribe every charge description in this enlarged invoice table exactly in Arabic and translate it literally into English. Return the printed amount and currency for each row. Do not infer charges from context."
-    result = extract_invoice_with_llm(prompt_text, file_bytes=image_bytes, filename="invoice-charge-table.png")
+    result = extract_invoice_with_llm(
+        prompt_text,
+        file_bytes=image_bytes,
+        filename="invoice-charge-table.png",
+        thinking_budget=INVOICE_REVIEW_THINKING_BUDGET,
+    )
     for item in result.get("line_items") or []:
         amount = to_decimal(item.get("total_amount"))
         description = item.get("service_description")
