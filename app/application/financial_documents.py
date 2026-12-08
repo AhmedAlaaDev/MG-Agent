@@ -512,6 +512,48 @@ def to_invoice_payload(document: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _sum_amounts(charges: List[Dict[str, Any]], field: str) -> Optional[str]:
+    amounts = [to_decimal(charge.get(field)) for charge in charges]
+    if any(amount is None for amount in amounts):
+        return None
+    return money_str(sum(amounts, Decimal("0")))
+
+
+def merge_repeated_charges(document: Dict[str, Any]) -> None:
+    """Sum charges that repeat the same description into one line, in place.
+
+    A debit note lists one OCEAN FREIGHT row per house; the operation is charged one OCEAN FREIGHT
+    cost line for the whole document. The line keeps the position of its first row.
+    """
+    groups: Dict[Tuple[str, Optional[str], Optional[str]], List[Dict[str, Any]]] = {}
+    for charge in document.get("charges") or []:
+        key = (
+            " ".join(str(charge.get("description") or "").split()).casefold(),
+            charge.get("original_currency"),
+            charge.get("tax_rate"),
+        )
+        groups.setdefault(key, []).append(charge)
+    if all(len(rows) == 1 for rows in groups.values()):
+        return
+    merged: List[Dict[str, Any]] = []
+    notes: List[str] = []
+    for rows in groups.values():
+        if len(rows) == 1:
+            merged.append(rows[0])
+            continue
+        quantities = [to_decimal(row.get("quantity")) for row in rows]
+        merged.append({
+            **rows[0],
+            "quantity": str(sum(quantities, Decimal("0")).normalize()) if all(q is not None for q in quantities) else "1",
+            "original_amount": _sum_amounts(rows, "original_amount"),
+            "payable_currency_amount": _sum_amounts(rows, "payable_currency_amount"),
+            "tax_amount": _sum_amounts(rows, "tax_amount"),
+        })
+        notes.append(f"{len(rows)} {rows[0].get('description')} lines were added into one line of {merged[-1]['original_amount']}.")
+    document["charges"] = merged
+    document["warnings"] = list(document.get("warnings") or []) + notes
+
+
 def document_from_invoice_result(result: Dict[str, Any], page_count: Optional[int] = None) -> Dict[str, Any]:
     """Present one AI-extracted invoice in the reviewable document shape."""
     charges = []

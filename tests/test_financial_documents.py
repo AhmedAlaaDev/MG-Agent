@@ -515,3 +515,67 @@ def test_cost_line_post_is_sent_again_after_a_transient_dataverse_error(monkeypa
     always_down = Client([503, 503, 503, 503])
     assert invoices._post_cost_line(always_down, {"xollsp_name": "OCEAN FREIGHT"}).status_code == 503
     assert always_down.calls == 4
+
+
+def test_repeated_charge_descriptions_each_get_their_own_cost_line():
+    from app.api.routers import invoices
+
+    reviewed = invoices._with_charge_identities({
+        "vendor_invoice_number": "msd2611801446",
+        "line_items": [
+            {"service_description": "OCEAN FREIGHT", "quantity": 1, "unit_price": 1394.90},
+            {"service_description": "OCEAN FREIGHT", "quantity": 1, "unit_price": 866.45},
+            {"service_description": "CFS", "quantity": 1, "unit_price": 250, "source_line_id": "KEEP#9"},
+        ],
+    })
+    items = reviewed["line_items"]
+    assert [item["source_line_id"] for item in items] == ["MSD2611801446#1", "MSD2611801446#2", "KEEP#9"]
+
+    saved = []
+
+    class Client:
+        def get(self, url):
+            class Rows:
+                def json(self_inner):
+                    return {"value": [dict(row) for row in saved if row["xollsp_name"] == "OCEAN FREIGHT"]}
+            return Rows()
+
+    for item in items[:2]:
+        existing = invoices._find_existing_invoice_cost_line(Client(), "op", True, "MSD2611801446", item)
+        assert existing is None
+        saved.append({
+            "xollsp_quotecostlineid": item["source_line_id"],
+            "xollsp_name": "OCEAN FREIGHT",
+            "xollsp_quantity": 1.0,
+            "xollsp_unitamount": item["unit_price"],
+            "xollsp_comments": invoices._invoice_cost_values(item)["comments"],
+        })
+    assert len(saved) == 2
+
+
+def test_repeated_charges_are_added_into_one_line():
+    from app.application.financial_documents import merge_repeated_charges
+
+    def charge(description, amount, quantity="1"):
+        return {"description": description, "quantity": quantity, "original_amount": amount, "original_currency": "USD",
+                "exchange_rate": None, "tax_rate": None, "payable_currency_amount": None, "tax_amount": None}
+
+    document = {
+        "warnings": [],
+        "charges": [
+            charge("OCEAN FREIGHT", "1394.90", "13.0"), charge("OCEAN FREIGHT", "866.45", "8.075"),
+            charge("OCEAN FREIGHT", "751.10", "7.0"), charge("OCEAN FREIGHT", "107.30", "1.0"),
+            charge("WAREHOUSE FEE", "690.00"), charge("REFUND", "1081.00"), charge("LSS", "115.00"),
+            charge("PSS", "184.00"), charge("CFS", "250.00"),
+        ],
+    }
+    merge_repeated_charges(document)
+
+    assert [c["description"] for c in document["charges"]] == ["OCEAN FREIGHT", "WAREHOUSE FEE", "REFUND", "LSS", "PSS", "CFS"]
+    assert document["charges"][0]["original_amount"] == "3119.75"
+    assert sum(float(c["original_amount"]) for c in document["charges"]) == 5439.75
+    assert "4 OCEAN FREIGHT lines" in document["warnings"][0]
+
+    untouched = {"warnings": [], "charges": [charge("CFS", "1.00"), charge("PSS", "2.00")]}
+    merge_repeated_charges(untouched)
+    assert len(untouched["charges"]) == 2 and untouched["warnings"] == []

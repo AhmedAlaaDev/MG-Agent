@@ -57,6 +57,7 @@ from app.infrastructure.spreadsheet.spreadsheet_extractor import extract_documen
 from app.application.financial_documents import (
     document_from_invoice_result,
     extract_financial_documents,
+    merge_repeated_charges,
     to_decimal,
     to_invoice_payload,
 )
@@ -543,6 +544,26 @@ def _invoice_line_token(item: Dict[str, Any]) -> Optional[str]:
     if not re.fullmatch(r"[^\[\]\x00-\x1f]{1,120}", line_id):
         raise ValueError(f"Charge identity '{line_id[:40]}' is not valid.")
     return f"{_INVOICE_LINE_TOKEN_PREFIX}{line_id}]"
+
+
+def _with_charge_identities(reviewed: Dict[str, Any]) -> Dict[str, Any]:
+    """Give every reviewed charge the identity the review screen uses: invoice number and position.
+
+    Older review screens send none. Without one, charges that share a description (four OCEAN FREIGHT
+    lines) all match the first saved cost line and overwrite it, leaving one cost line for four charges.
+    """
+    items = reviewed.get("line_items")
+    if not isinstance(items, list):
+        return reviewed
+    reference = str(reviewed.get("vendor_invoice_number") or "").strip().upper() or "UNREFERENCED"
+    return {
+        **reviewed,
+        "line_items": [
+            item if not isinstance(item, dict) or item.get("source_line_id") not in (None, "")
+            else {**item, "source_line_id": f"{reference}#{index + 1}"}
+            for index, item in enumerate(items)
+        ],
+    }
 
 
 def _invoice_cost_values(item: Dict[str, Any]) -> Dict[str, Any]:
@@ -1135,6 +1156,7 @@ async def extract_invoice_documents(
             progress_logger.info("Invoice review per-document AI enrichment finished: method=%s seconds=%.1f", method, time.perf_counter() - ai_started)
 
         for document in documents:
+            merge_repeated_charges(document)
             printed_currency = _printed_amount_words_currency(raw_text, document.get("source_pages") or [])
             if printed_currency:
                 document["payable_currency"] = printed_currency
@@ -1556,7 +1578,7 @@ async def _extract_invoice_once(
             raw_text = extracted.get("text", "") or ""
 
         if reviewed_data is not None:
-            extracted_data = reviewed_data
+            extracted_data = _with_charge_identities(reviewed_data)
         else:
             with llm_request_overrides(provider_val, model_val):
                 extracted_data = extract_invoice_with_llm(raw_text, file_bytes=file_bytes, filename=filename)
