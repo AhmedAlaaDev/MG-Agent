@@ -679,3 +679,19 @@ def test_saco_references_survive_garbled_punctuation_and_never_use_the_container
     # The container misread with a B for the 8 must not be taken as the B/L.
     assert _saco_bill_of_lading("CSNUB291582 and CSNU8291582", "CSNU8291582") is None
     assert _saco_bill_of_lading("CSNUB291582 GLSEALX2611011", "CSNU8291582") == "GLSEALX2611011"
+
+
+def test_a_container_read_twice_is_replaced_by_the_ai_bill_of_lading_or_left_empty():
+    from app.api.routers.invoices import _replace_container_read_as_bill_of_lading
+
+    document = {"container_number": "CSNU8291582", "bill_of_lading": "CSNUB291582", "warnings": []}
+    _replace_container_read_as_bill_of_lading(document, {"bill_of_lading": "PSLSHAALE02244"})
+    assert document["bill_of_lading"] == "PSLSHAALE02244" and document["warnings"] == []
+
+    document = {"container_number": "CSNU8291582", "bill_of_lading": "CSNUB291582", "warnings": []}
+    _replace_container_read_as_bill_of_lading(document, {"bill_of_lading": "CSNUB291582"})
+    assert document["bill_of_lading"] is None and len(document["warnings"]) == 1
+
+    untouched = {"container_number": "CSNU8291582", "bill_of_lading": "PSLSHAALE02244", "warnings": []}
+    _replace_container_read_as_bill_of_lading(untouched, {"bill_of_lading": "OTHER123456"})
+    assert untouched["bill_of_lading"] == "PSLSHAALE02244"

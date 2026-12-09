@@ -321,7 +321,7 @@ def _saco_container(joined: str) -> Optional[str]:
 _OCR_DIGIT_LOOKALIKES = str.maketrans({"B": "8", "S": "5", "O": "0", "I": "1", "Z": "2"})
 
 
-def _same_reference_read(left: str, right: Optional[str]) -> bool:
+def same_reference_read(left: str, right: Optional[str]) -> bool:
     """True when two tokens differ only by letters OCR confuses with digits."""
     if not right:
         return False
@@ -330,7 +330,7 @@ def _same_reference_read(left: str, right: Optional[str]) -> bool:
 
 def _saco_bill_of_lading(joined: str, container: Optional[str]) -> Optional[str]:
     for token in re.findall(r"\b[A-Z]{4,}[A-Z0-9]*\d{6,}\b", joined.upper()):
-        if token != container and not _is_saco_container_token(token) and not _same_reference_read(token, container):
+        if token != container and not _is_saco_container_token(token) and not same_reference_read(token, container):
             return token
     return None
 
@@ -365,7 +365,7 @@ def _saco_shipment_references(lines: List[str]) -> Tuple[Optional[str], Optional
             continue
         # OCR reads the O of an owner code as a zero.
         container = _saco_container(tokens[0][:4].translate(str.maketrans("0158", "OISB")) + tokens[0][4:])
-        bill_of_lading = next((token for token in reversed(tokens[1:]) if not _same_reference_read(token, container)), None)
+        bill_of_lading = next((token for token in reversed(tokens[1:]) if not same_reference_read(token, container)), None)
         if container and bill_of_lading:
             return container, bill_of_lading
     return None, None

@@ -59,6 +59,7 @@ from app.application.financial_documents import (
     extract_financial_documents,
     fill_missing_payable_currency,
     merge_repeated_charges,
+    same_reference_read,
     to_decimal,
     to_invoice_payload,
 )
@@ -1522,6 +1523,22 @@ def _sea_freight_route_bindings(
     }
 
 
+def _replace_container_read_as_bill_of_lading(document: Dict[str, Any], ai_document: Dict[str, Any]) -> None:
+    """OCR can read the container number a second time as the B/L; keep the AI's B/L, or leave it empty."""
+    container = document.get("container_number")
+    bill_of_lading = document.get("bill_of_lading")
+    if not (container and bill_of_lading and same_reference_read(bill_of_lading, container)):
+        return
+    ai_bill_of_lading = ai_document.get("bill_of_lading")
+    if ai_bill_of_lading and not same_reference_read(ai_bill_of_lading, container):
+        document["bill_of_lading"] = ai_bill_of_lading
+        return
+    document["bill_of_lading"] = None
+    document["warnings"] = list(document.get("warnings") or []) + [
+        "The B/L read from the page matches the container number; enter the B/L from the document."
+    ]
+
+
 def _merge_financial_ai_result(document: Dict[str, Any], ai_document: Dict[str, Any]) -> None:
     stable_fields = ("document_reference", "vendor_name", "vendor_vat_number", "invoice_date", "bill_of_lading", "container_number")
     for field in stable_fields:
@@ -1532,6 +1549,7 @@ def _merge_financial_ai_result(document: Dict[str, Any], ai_document: Dict[str, 
             document[field] = ai_document[field]
     if document.get("document_type") == "vendor_invoice":
         document["document_type_label"] = "Invoice"
+    _replace_container_read_as_bill_of_lading(document, ai_document)
     document["source_pages"] = document.get("source_pages") or ai_document.get("source_pages", [])
     document["calculated_total"] = str(round(float(document.get("subtotal") or 0) + float(document.get("tax_amount") or 0), 2))
     warnings = list(dict.fromkeys((document.get("warnings") or []) + (ai_document.get("warnings") or [])))
