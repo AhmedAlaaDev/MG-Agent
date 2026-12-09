@@ -318,9 +318,19 @@ def _saco_container(joined: str) -> Optional[str]:
     return None
 
 
+_OCR_DIGIT_LOOKALIKES = str.maketrans({"B": "8", "S": "5", "O": "0", "I": "1", "Z": "2"})
+
+
+def _same_reference_read(left: str, right: Optional[str]) -> bool:
+    """True when two tokens differ only by letters OCR confuses with digits."""
+    if not right:
+        return False
+    return left.upper().translate(_OCR_DIGIT_LOOKALIKES) == right.upper().translate(_OCR_DIGIT_LOOKALIKES)
+
+
 def _saco_bill_of_lading(joined: str, container: Optional[str]) -> Optional[str]:
     for token in re.findall(r"\b[A-Z]{4,}[A-Z0-9]*\d{6,}\b", joined.upper()):
-        if token != container and not _is_saco_container_token(token):
+        if token != container and not _is_saco_container_token(token) and not _same_reference_read(token, container):
             return token
     return None
 
@@ -337,27 +347,27 @@ def _is_saco_container_token(token: str) -> bool:
     )
 
 
-_SACO_SHIPMENT_LINE_RE = re.compile(
-    r"^\W*(?P<container>[A-Z0-9]{10,12})\s*:.*?\b\d{2}-\d{2}-\d{4}\b.*?(?P<bl>[A-Z0-9]{8,})\s*:",
-    re.IGNORECASE,
-)
-
-
 def _saco_shipment_references(lines: List[str]) -> Tuple[Optional[str], Optional[str]]:
     """Container and B/L from the printed line that carries the arrival date.
 
-    The booking number sits on the next line and looks like a container, so it must not be searched for
-    anywhere else on the page.
+    The container is printed first and the B/L last. The booking number sits on the next line and looks
+    like a container, so it must not be searched for anywhere else on the page. OCR garbles the Arabic
+    labels and the colons, so only the reference tokens are used.
     """
     for line in lines:
-        found = _SACO_SHIPMENT_LINE_RE.match(line)
-        if not found:
+        if not re.search(r"\b\d{2}-\d{2}-\d{4}\b", line):
             continue
-        token = found.group("container").upper()
+        tokens = [
+            token for token in re.findall(r"[A-Z0-9]{8,}", line.upper())
+            if re.search(r"[A-Z]", token) and re.search(r"\d", token)
+        ]
+        if len(tokens) < 2:
+            continue
         # OCR reads the O of an owner code as a zero.
-        container = _saco_container(token[:4].translate(str.maketrans("0158", "OISB")) + token[4:])
-        if container:
-            return container, found.group("bl").upper()
+        container = _saco_container(tokens[0][:4].translate(str.maketrans("0158", "OISB")) + tokens[0][4:])
+        bill_of_lading = next((token for token in reversed(tokens[1:]) if not _same_reference_read(token, container)), None)
+        if container and bill_of_lading:
+            return container, bill_of_lading
     return None, None
 
 

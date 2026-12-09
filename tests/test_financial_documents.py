@@ -668,3 +668,14 @@ def test_saco_container_and_bl_come_from_the_arrival_date_line_not_the_booking_n
     assert _saco_shipment_references(lines) == ("CSNU8291582", "PSLSHAALE02244")
 
     assert _saco_shipment_references(["no printed references here"]) == (None, None)
+
+
+def test_saco_references_survive_garbled_punctuation_and_never_use_the_container_as_bl():
+    from app.application.financial_documents import _saco_bill_of_lading, _saco_shipment_references
+
+    assert _saco_shipment_references(["CSNU8291582 ; dolaJl 05-12-2026 Ayli PSLSHAALE02244 dodoul"]) == ("CSNU8291582", "PSLSHAALE02244")
+    assert _saco_shipment_references(["IM26110472 : dl>yJl 08-12-2026 297923900"]) == (None, None)
+
+    # The container misread with a B for the 8 must not be taken as the B/L.
+    assert _saco_bill_of_lading("CSNUB291582 and CSNU8291582", "CSNU8291582") is None
+    assert _saco_bill_of_lading("CSNUB291582 GLSEALX2611011", "CSNU8291582") == "GLSEALX2611011"
