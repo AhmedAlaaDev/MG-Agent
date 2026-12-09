@@ -337,6 +337,30 @@ def _is_saco_container_token(token: str) -> bool:
     )
 
 
+_SACO_SHIPMENT_LINE_RE = re.compile(
+    r"^\W*(?P<container>[A-Z0-9]{10,12})\s*:.*?\b\d{2}-\d{2}-\d{4}\b.*?(?P<bl>[A-Z0-9]{8,})\s*:",
+    re.IGNORECASE,
+)
+
+
+def _saco_shipment_references(lines: List[str]) -> Tuple[Optional[str], Optional[str]]:
+    """Container and B/L from the printed line that carries the arrival date.
+
+    The booking number sits on the next line and looks like a container, so it must not be searched for
+    anywhere else on the page.
+    """
+    for line in lines:
+        found = _SACO_SHIPMENT_LINE_RE.match(line)
+        if not found:
+            continue
+        token = found.group("container").upper()
+        # OCR reads the O of an owner code as a zero.
+        container = _saco_container(token[:4].translate(str.maketrans("0158", "OISB")) + token[4:])
+        if container:
+            return container, found.group("bl").upper()
+    return None, None
+
+
 def _saco_identity(raw: Dict[str, Any], joined: str) -> Dict[str, Any]:
     lines = raw["lines"]
     reference = raw.get("reference") or _SACO_REFERENCE_RE.search(joined)
@@ -346,7 +370,8 @@ def _saco_identity(raw: Dict[str, Any], joined: str) -> Dict[str, Any]:
     tax = re.search(r"\b(\d{9})\b", dated_lines) or re.search(r"\b(\d{9})\b", joined)
     registration_line = next((line for line in lines if tax and tax.group(1) in line), "")
     date = re.search(r"\b(\d{2}-\d{2}-\d{4})\b", registration_line)
-    container = _saco_container(joined)
+    printed_container, printed_bill_of_lading = _saco_shipment_references(lines)
+    container = printed_container or _saco_container(joined)
     return {
         "document_reference": reference.upper() if isinstance(reference, str) else reference.group(1).upper() if reference else None,
         "reference_label": "INVOICE NO",
@@ -356,7 +381,7 @@ def _saco_identity(raw: Dict[str, Any], joined: str) -> Dict[str, Any]:
         "vendor_vat_number": tax.group(1) if tax else None,
         "invoice_date": date.group(1) if date else None,
         "due_date": None,
-        "bill_of_lading": _saco_bill_of_lading(joined, container),
+        "bill_of_lading": printed_bill_of_lading or _saco_bill_of_lading(joined, container),
         "container_number": container,
     }
 

@@ -652,3 +652,19 @@ def test_sea_freight_without_a_destination_is_refused_with_the_operation_named()
     assert _sea_freight_route_bindings("s2", services, None, None, "operation O-1") == {}
     with pytest.raises(ValueError, match=r"Destination on operation O-1"):
         _sea_freight_route_bindings("s1", services, "o", None, "operation O-1")
+
+
+def test_saco_container_and_bl_come_from_the_arrival_date_line_not_the_booking_number():
+    from app.application.financial_documents import _saco_shipment_references
+
+    lines = [
+        "SACO SHIPPING EGYPT",
+        "00CU9062909 : dsp e_sy 05-12-2026 Jpg Avli GLSEALX2611011 : 4_saJguJl 5,",
+        "EALX2611011 : jou! e_) Sales: jooll E95",
+    ]
+    assert _saco_shipment_references(lines) == ("OOCU9062909", "GLSEALX2611011")
+
+    lines = ["CSNU8291582 : 4___igloJl a_4, 05-12-2026 :Jp�ogll ayli PSLSHAALE02244 : dodoul @5,"]
+    assert _saco_shipment_references(lines) == ("CSNU8291582", "PSLSHAALE02244")
+
+    assert _saco_shipment_references(["no printed references here"]) == (None, None)
