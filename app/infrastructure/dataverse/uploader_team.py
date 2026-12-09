@@ -39,6 +39,19 @@ def alternative_consignees(count: int, start: Optional[int] = None) -> list[int]
     return [first if i % 2 == 0 else other for i in range(count)]
 
 
+def take_reporting_choice(record: dict) -> bool:
+    """Remove the review marker and say whether the reviewer chose this operation's reporting consignee.
+
+    Without a choice the reporting fields leave the payload too: the extractor always reads them as
+    "not hidden", which would reset what a re-uploaded operation already has.
+    """
+    reviewed = record.pop("_reporting_reviewed", None) is True
+    if not reviewed:
+        record.pop("mesco_hideconsignee", None)
+        record.pop("mesco_alternativeconsignee", None)
+    return reviewed
+
+
 def uploader_team_names(client: Any, user_id: Optional[str]) -> list[str]:
     """Names of the teams the uploader belongs to. Empty when there is no uploader or the lookup fails."""
     if not user_id:
