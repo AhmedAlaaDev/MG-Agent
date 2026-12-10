@@ -41,6 +41,8 @@ To add a parser: implement `is_*` + `parse_*` in `app/infrastructure/pdf/parsers
 
 **Direct-parse routing.** `process_pdf_bytes` (the `/test/pdf/batch` path) and `POST /extract/file` (used by the Dynamics B/L review screen, and by `/extract/pdf`) use `pdf_standard_master_bl` without the LLM only when `standard_master_bl_gaps` is empty (master B/L, shipper, consignee, vessel, origin and destination all present). Otherwise the document goes through `parse_document_intelligently`, where the LLM result is kept and the deterministic record only fills or overrides the trusted fields that passed the gates above.
 
+**One Master per manifest.** On `POST /extract/file`, records that carry two or more House B/Ls under a single Master B/L number become one Master with those Houses, whatever layout the model reported. Records stay on separate Master cards when they name different Master B/Ls, or when a row besides the Master's own has no House number. A document titled as a cargo or container manifest that numbers two or more Houses is not read as a standard House B/L.
+
 ## 3. Gemini
 
 `app.infrastructure.ai.ai_extractor` sends a JSON schema (`MULTI_BL_JSON_SCHEMA`) and a system prompt. Older import names `extract_with_azure_openai` / `extract_records_with_azure_openai` are aliases for the Gemini implementations.
