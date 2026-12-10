@@ -879,6 +879,37 @@ def _exchange_rate_for(currency_id: Optional[str], currencies: List[Dict[str, An
 _IDEMPOTENT_RESULTS: Dict[str, InvoiceExtractResponse] = {}
 _IDEMPOTENT_LOCKS: Dict[str, asyncio.Lock] = {}
 _IDEMPOTENT_LIMIT = 500
+_COST_LINE_CHECK_CHUNK = 50
+
+
+def _posted_cost_line_ids(results: Optional[List[Dict[str, Any]]]) -> set:
+    """Cost line ids reported by one posting: updated, created, or created with only a record URL."""
+    ids = set()
+    for result in results or []:
+        if result.get("type") == "container":
+            continue
+        from_url = re.search(r"\(([0-9a-fA-F-]{36})\)", str(result.get("entity_url") or ""))
+        line_id = result.get("xollsp_quotecostlineid") or result.get("id") or (from_url and from_url.group(1))
+        if line_id:
+            ids.add(str(line_id).lower())
+    return ids
+
+
+def _cost_lines_still_exist(response: InvoiceExtractResponse) -> bool:
+    """False when a cost line of an earlier posting was deleted in Dynamics since."""
+    from app.infrastructure.dataverse.client_service import DataverseClientService
+
+    ids = sorted(_posted_cost_line_ids(response.dataverse_results))
+    if not ids:
+        return True
+    client = DataverseClientService.get_instance()
+    for start in range(0, len(ids), _COST_LINE_CHECK_CHUNK):
+        chunk = ids[start:start + _COST_LINE_CHECK_CHUNK]
+        condition = " or ".join(f"xollsp_quotecostlineid eq {line_id}" for line_id in chunk)
+        url = f"xollsp_quotecostlines?$select=xollsp_quotecostlineid&$filter={condition}"
+        if len(client.get(url).json().get("value", [])) < len(chunk):
+            return False
+    return True
 
 
 @router.post("/extract/invoice", response_model=InvoiceExtractResponse, tags=["Invoice Extraction"])
@@ -918,8 +949,9 @@ async def extract_invoice(
         return await _extract_invoice_once(**args)
     lock = _IDEMPOTENT_LOCKS.setdefault(key, asyncio.Lock())
     async with lock:
-        if key in _IDEMPOTENT_RESULTS:
-            return _IDEMPOTENT_RESULTS[key]
+        cached = _IDEMPOTENT_RESULTS.get(key)
+        if cached and _cost_lines_still_exist(cached):
+            return cached
         response = await _extract_invoice_once(**args)
         has_failed_dataverse_result = any(
             result.get("success") is False

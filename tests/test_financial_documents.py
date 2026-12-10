@@ -300,6 +300,52 @@ def test_idempotency_key_does_not_cache_failed_cost_line_results(monkeypatch):
     assert len(calls) == 2
 
 
+def test_retry_posts_again_when_a_cached_cost_line_was_deleted(monkeypatch):
+    from app.api.routers import invoices
+    from app.api.schemas import InvoiceExtractResponse
+    from app.infrastructure.dataverse.client_service import DataverseClientService
+
+    first_id = "11111111-1111-1111-1111-111111111111"
+    second_id = "22222222-2222-2222-2222-222222222222"
+    in_dynamics = set()
+    postings = []
+
+    async def fake_once(**kwargs):
+        postings.append(kwargs)
+        in_dynamics.update({first_id, second_id})
+        return InvoiceExtractResponse(
+            success=True,
+            dataverse_results=[
+                {"type": "container", "success": True, "id": "not-a-cost-line"},
+                {"success": True, "xollsp_quotecostlineid": first_id},
+                {"success": True, "entity_url": f"https://org/api/data/v9.2/xollsp_quotecostlines({second_id})"},
+            ],
+        )
+
+    class _Client:
+        def get(self, url):
+            rows = [{"xollsp_quotecostlineid": line_id} for line_id in in_dynamics if line_id in url]
+
+            class _Resp:
+                def json(self):
+                    return {"value": rows}
+            return _Resp()
+
+    monkeypatch.setattr(invoices, "_extract_invoice_once", fake_once)
+    monkeypatch.setattr(DataverseClientService, "get_instance", classmethod(lambda cls: _Client()))
+    invoices._IDEMPOTENT_RESULTS.clear()
+    common = dict(file=None, operation_id="op", current_bl=None, post_to_dataverse=True, reviewed_json="{}",
+                  llm_provider=None, llm_model=None, idempotency_key="deleted-lines")
+
+    first = asyncio.run(invoices.extract_invoice(**common))
+    assert asyncio.run(invoices.extract_invoice(**common)) is first
+    assert len(postings) == 1
+
+    in_dynamics.discard(second_id)
+    assert asyncio.run(invoices.extract_invoice(**common)) is not first
+    assert len(postings) == 2
+
+
 def test_without_key_each_call_runs(monkeypatch):
     from app.api.routers import invoices
     from app.api.schemas import InvoiceExtractResponse
