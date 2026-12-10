@@ -18,6 +18,9 @@ _HOUSE_HINT_RE = re.compile(
     r"\b(?:HOUSE\s+B/?L|H\s*/?\s*BL|CFS\s*/\s*CFS|AS\s+AGENT\s+TO\s+CARRIER)\b",
     re.I,
 )
+_MANIFEST_TITLE_RE = re.compile(r"\b(?:CARGO|CONTAINER)\s+MANIFEST\b", re.I)
+# A House number written after its own label, as in the "HBL : <no>" blocks of a manifest.
+_LABELLED_HBL_RE = re.compile(r"\bH\s*/?\s*BL\s*(?:NO\.?)?\s*:\s*([A-Z0-9\-]*\d[A-Z0-9\-]*)", re.I)
 _TPALX_RE = re.compile(r"\b(TPALX\d{6,10})\b", re.I)
 _CONTAINER_RE = re.compile(
     r"\b([A-Z]{4}\d{7})\s*/\s*([A-Z0-9]{4,15})\s*/\s*(20|40)\s*([A-Z0-9]{0,4})\b",
@@ -530,10 +533,22 @@ def _extract_ata_pod(text: str) -> Optional[str]:
     return _parse_bl_date(m.group(1))
 
 
+def _is_manifest_of_several_houses(text: str, hbl: str) -> bool:
+    """True for a manifest that numbers two or more Houses, by label or in a table column."""
+    if not _MANIFEST_TITLE_RE.search(text):
+        return False
+    upper = text.upper()
+    if len(set(_LABELLED_HBL_RE.findall(upper))) >= 2:
+        return True
+    series = re.sub(r"\d+$", "", hbl)
+    return bool(series) and len(set(re.findall(rf"\b{re.escape(series)}\d{{3,}}\b", upper))) >= 2
+
+
 def is_standard_house_bl(text: str) -> bool:
     if not text or not text.strip():
         return False
-    if not _extract_hbl(text):
+    hbl = _extract_hbl(text)
+    if not hbl or _is_manifest_of_several_houses(text, hbl):
         return False
     upper = text.upper()
     return bool(_HOUSE_HINT_RE.search(upper) or "SAID TO CONTAIN" in upper)

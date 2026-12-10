@@ -193,6 +193,40 @@ def _should_use_gemini_workbook_llm(records: List[Dict[str, Any]], raw_text: str
     return False
 
 
+def _split_one_master_manifest(
+    records: List[Dict[str, Any]],
+) -> Optional[tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]]:
+    """Return (Master's own row, House rows) when the records are the Houses of one Master B/L.
+
+    The review screen's per-Master switches need every House on one Master card, whatever
+    layout the model reported. None when the records name different Master B/Ls, or when
+    grouping them would drop a row that has no House number.
+    """
+    master_numbers = {
+        _normalize_manifest_key(r["mesco_masterblno"]) for r in records if r.get("mesco_masterblno")
+    }
+    if len(master_numbers) != 1:
+        return None
+
+    houses: List[Dict[str, Any]] = []
+    other_rows: List[Dict[str, Any]] = []
+    for record in records:
+        house_number = _normalize_manifest_key(record.get("mesco_houseblno") or "")
+        is_house = house_number and house_number not in master_numbers
+        (houses if is_house else other_rows).append(record)
+
+    if len({_normalize_manifest_key(h["mesco_houseblno"]) for h in houses}) < 2:
+        return None
+    if len(other_rows) > 1 or not all(r.get("mesco_masterblno") for r in other_rows):
+        return None
+    if other_rows:
+        return other_rows[0], houses
+
+    # The Master card takes its number from the first House.
+    master_bl = next(h["mesco_masterblno"] for h in houses if h.get("mesco_masterblno"))
+    return None, [{**houses[0], "mesco_masterblno": master_bl}, *houses[1:]]
+
+
 def _response_from_intelligent_parse(
     parse_result,
     raw_text: str,
@@ -222,8 +256,12 @@ def _response_from_intelligent_parse(
         if r.get("mesco_masterblno") and not r.get("mesco_houseblno")
     ]
 
-    if layout in ("manifest", "master_with_houses") and len(house_recs) >= 2:
-        master_record = master_recs[0] if master_recs else None
+    grouped = _split_one_master_manifest(records)
+    if not grouped and layout in ("manifest", "master_with_houses") and len(house_recs) >= 2:
+        grouped = (master_recs[0] if master_recs else None, house_recs)
+
+    if grouped:
+        master_record, house_recs = grouped
         crm_output = records_to_master_json(house_recs, master_record=master_record)
         house_output = records_to_house_json(house_recs, master_record=master_record)
         extraction_quality["consolidated_house_count"] = len(house_recs)
@@ -1324,6 +1362,18 @@ async def _extract_file_inner_impl(
             "mode": "one_master_per_bl_record",
             "document_layout": parse_result.document_layout,
         }
+
+        grouped = _split_one_master_manifest(parse_result.records)
+        if grouped:
+            master_record, house_records = grouped
+            extraction_quality["consolidated_house_count"] = len(house_records)
+            extraction_quality["record_routing"]["mode"] = "one_master_with_house_records"
+            crm_output = records_to_master_json(house_records, master_record=master_record)
+            house_output = records_to_house_json(house_records, master_record=master_record)
+            return _build_response(
+                crm_output, raw_text, extraction_quality,
+                post_to_dataverse, download, house_output, bl_type=bl_type,
+            )
 
         if len(parse_result.records) >= 2:
             extraction_quality["multi_bl_count"] = len(parse_result.records)
