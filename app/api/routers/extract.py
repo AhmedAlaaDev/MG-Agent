@@ -776,6 +776,11 @@ async def extract_file(
         True,
         description="Apply CRM business rules (freight→booking, load type, LCL TEUs, house totals)",
     ),
+    post_to_dataverse_query: Optional[bool] = Query(
+        None,
+        alias="post_to_dataverse",
+        description="false here also stops the upload (the review screen reads files this way)",
+    ),
 ):
     # When /extract/house or /extract/master call this as a plain function,
     # unresolved Form()/File() defaults remain FastAPI param objects — not
@@ -785,6 +790,9 @@ async def extract_file(
             llm_provider, llm_model, post_to_dataverse, download, apply_custom_rules
         )
     )
+    # Only an explicit false: a direct Python call leaves the unresolved Query default here.
+    if post_to_dataverse_query is False:
+        post_to_dataverse = False
     provider_val = llm_provider.value if llm_provider else None
     model_val = llm_model.value if llm_model else None
     try:

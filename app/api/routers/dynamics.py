@@ -58,7 +58,9 @@ from app.core.llm_context import (
 from app.core.llm_models import GeminiModelQuery, LlmProviderQuery
 from app.domain.rules.validator import validate_and_correct
 from app.application.crm_output_formatter import (
+    MASTER_HOUSES_KEY,
     apply_bl_type_to_crm_payload,
+    is_house_bl_type,
     normalize_bl_type,
     records_to_house_json,
     records_to_master_json,
@@ -132,6 +134,12 @@ async def upload_to_dataverse(
         return DataverseUploadResponse(success=False, error=str(exc))
 
 
+def _stated_bl_type(payload: Dict[str, Any]) -> str:
+    """The type the payload itself states. A record holding several houses is their master."""
+    houses = payload.get(MASTER_HOUSES_KEY) or []
+    return "house" if is_house_bl_type(payload.get("mesco_bltype")) and len(houses) <= 1 else "master"
+
+
 @router.post(
     "/upload/dataverse/json",
     response_model=DataverseUploadResponse,
@@ -140,9 +148,12 @@ async def upload_to_dataverse(
 )
 async def upload_to_dataverse_json(
     payload: Dict[str, Any] = Body(..., description="CRM JSON structure (the 'data' field from extract endpoints)"),
-    bl_type: BlTypeQuery = Query(
-        BlTypeQuery.master,
-        description="B/L type for the created operation: master or house (sets mesco_bltype on upload)",
+    bl_type: Optional[BlTypeQuery] = Query(
+        None,
+        description=(
+            "B/L type for the created operation: master or house (sets mesco_bltype on upload). "
+            "Omit to keep the payload's mesco_bltype; master when it has none."
+        ),
     ),
     apply_custom_rules: bool = Query(
         True,
@@ -154,7 +165,7 @@ async def upload_to_dataverse_json(
 
         with use_custom_rules(apply_custom_rules):
             if isinstance(payload, dict):
-                apply_bl_type_to_crm_payload(payload, bl_type.value)
+                apply_bl_type_to_crm_payload(payload, bl_type.value if bl_type else _stated_bl_type(payload))
                 prepare_crm_payload_for_upload(payload)
             result = upload_crm_json(payload)
         return DataverseUploadResponse(success=True, result=result)

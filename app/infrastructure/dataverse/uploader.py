@@ -81,6 +81,7 @@ from app.application.crm_output_formatter import (
     infer_package_unit_label,
     is_house_bl_type,
     prepare_standalone_house_upload,
+    unwrap_single_house,
 )
 
 logger = logging.getLogger(__name__)
@@ -3319,6 +3320,7 @@ def upload_crm_json(
     payload = _strip_null(payload)
 
     if is_house_bl_type(payload.get("mesco_bltype")):
+        payload = unwrap_single_house(payload)
         prepare_standalone_house_upload(payload)
 
     result: UploadResult = {
