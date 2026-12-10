@@ -5,7 +5,13 @@ from fastapi.testclient import TestClient
 
 import app.api.routers.extract as extract_router
 import app.infrastructure.dataverse.uploader as uploader
-from app.infrastructure.dataverse.uploader_team import ALTERNATIVE_EURO, LOAD_LCL, PORT_SAID_TEAM
+from app.infrastructure.dataverse.uploader_team import (
+    ALEXANDRIA_TEAM,
+    ALTERNATIVE_EURO,
+    ALTERNATIVE_MESCO,
+    LOAD_LCL,
+    PORT_SAID_TEAM,
+)
 from app.main import app
 
 MASTER_BL_TYPE = 886150001
@@ -143,6 +149,42 @@ def test_the_bl_type_query_still_overrides_the_payload(dataverse):
     _import(_review_payload(mesco_masterblno="MBL-9"), query="?bl_type=master")
 
     assert [op["is_house"] for op in dataverse] == [False, True]
+
+
+def _upload_manifest(monkeypatch, team, choices):
+    """Import one Master with a House per choice; returns the reporting fields patched onto each House."""
+    patches = {}
+    monkeypatch.setattr(uploader, "uploader_team_names", lambda _client, _user: [team])
+    monkeypatch.setattr(uploader, "_update_entity", lambda _c, _e, record_id, patch: patches.update({record_id: patch}))
+    payload = _review_payload(bl_type=MASTER_BL_TYPE, mesco_masterblno="MBL-9")
+    payload[HOUSES] = [
+        {"mesco_bltype": HOUSE_BL_TYPE, "mesco_masterblno": f"HBL-{n}", "mesco_loadtype": LOAD_LCL, **choice}
+        for n, choice in enumerate(choices, start=1)
+    ]
+    result = _import(payload)
+    return [patches.get(house["id"], {}).get("mesco_alternativeconsignee") for house in result["houses"]]
+
+
+def test_a_manifest_alternates_the_alternative_consignee_across_its_houses(dataverse, monkeypatch):
+    alternatives = _upload_manifest(monkeypatch, ALEXANDRIA_TEAM, [{}] * 5)
+
+    first, second = alternatives[:2]
+    assert {first, second} == {ALTERNATIVE_MESCO, ALTERNATIVE_EURO}
+    assert alternatives == [first, second, first, second, first]
+
+
+def test_a_reviewed_house_does_not_break_the_alternation_of_the_others(dataverse, monkeypatch):
+    not_hidden = {"_reporting_reviewed": True, "mesco_hideconsignee": False, "mesco_alternativeconsignee": None}
+
+    first, reviewed, third, fourth = _upload_manifest(monkeypatch, ALEXANDRIA_TEAM, [{}, not_hidden, {}, {}])
+
+    assert reviewed is None
+    assert third != first
+    assert fourth == first
+
+
+def test_a_port_said_manifest_hides_no_consignee(dataverse, monkeypatch):
+    assert _upload_manifest(monkeypatch, PORT_SAID_TEAM, [{}] * 3) == [None, None, None]
 
 
 @pytest.mark.parametrize(
