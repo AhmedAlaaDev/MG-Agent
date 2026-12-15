@@ -72,7 +72,19 @@ def split_pages(raw_text: str) -> List[Tuple[int, str]]:
         pages = [(i + 1, chunk) for i, chunk in enumerate(text.split("\f")) if chunk.strip()]
     else:
         pages = [(1, text)]
-    return [(number, _visual_block(body)) for number, body in pages]
+    return [(number, _visual_block(body)) for number, body in _one_body_per_page(pages)]
+
+
+def _one_body_per_page(pages: List[Tuple[int, str]]) -> List[Tuple[int, str]]:
+    """A page read twice (its native text layer, then OCR) is one page: keep the first read, in page order.
+
+    Mixed PDFs list the native text of their text pages first and the OCR of every page after it.
+    Treating both as pages made one invoice appear twice, the second time with misread OCR totals.
+    """
+    first_read: Dict[int, str] = {}
+    for number, body in pages:
+        first_read.setdefault(number, body)
+    return sorted(first_read.items())
 
 
 def _visual_block(body: str) -> str:

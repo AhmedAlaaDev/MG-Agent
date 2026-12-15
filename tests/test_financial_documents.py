@@ -741,3 +741,79 @@ def test_a_container_read_twice_is_replaced_by_the_ai_bill_of_lading_or_left_emp
     untouched = {"container_number": "CSNU8291582", "bill_of_lading": "PSLSHAALE02244", "warnings": []}
     _replace_container_read_as_bill_of_lading(untouched, {"bill_of_lading": "OTHER123456"})
     assert untouched["bill_of_lading"] == "PSLSHAALE02244"
+
+
+_HYBRID_TEXT = """[NATIVE PDF TEXT]
+--- PAGE 2 ---
+[VISUAL WORD ORDER]
+INV-2026-38042 : ر قم ة بمطال
+1غيف رت  ف يمصارEGP
+1920.00
+[BLOCK ORDER]
+INV-2026-38042 block order copy
+--- PAGE 1 ---
+[OCR FULL PAGE BEST]
+INV-2026-38034 ocr page one
+--- PAGE 2 ---
+[OCR FULL PAGE BEST]
+INV-2026-38042 ocr page two with misread totals
+--- PAGE 3 ---
+[OCR FULL PAGE BEST]
+INV-2026-38040 ocr page three
+"""
+
+
+def test_a_page_read_as_native_text_and_again_by_ocr_is_one_page_in_page_order():
+    from app.application.financial_documents import split_documents, split_pages
+
+    pages = split_pages(_HYBRID_TEXT)
+    assert [number for number, _ in pages] == [1, 2, 3]
+    assert "1920.00" in dict(pages)[2] and "misread totals" not in dict(pages)[2]
+    assert [(d["reference"], d["pages"]) for d in split_documents(_HYBRID_TEXT)] == [
+        ("INV-2026-38034", [1]), ("INV-2026-38042", [2]), ("INV-2026-38040", [3]),
+    ]
+
+
+def _consistent_document(description: str) -> dict:
+    return {
+        "source_pages": [2], "warnings": [], "vendor_vat_number": "297923900", "payable_currency": "EGP",
+        "subtotal": "1920.00", "tax_amount": "0.00", "payable_amount": "1920.00",
+        "charges": [{"description": description, "original_amount": "1920.00", "payable_currency_amount": "1920.00"}],
+    }
+
+
+def test_text_layer_invoice_with_arabic_labels_gets_its_labels_read_from_the_page_image_only(monkeypatch):
+    from app.api.routers import invoices
+
+    relabelled, ai_reads = [], []
+    monkeypatch.setattr(invoices, "_pdf_page_subset", lambda file_bytes, pages: b"page")
+    monkeypatch.setattr(invoices, "_enrich_arabic_charge_labels", lambda document, page_bytes, rotated: relabelled.append(document["source_pages"]))
+    monkeypatch.setattr(invoices, "_enrich_single_financial_document", lambda *args: ai_reads.append(args[0]) or True)
+
+    arabic = _consistent_document("غيف رت يمصار")
+    latin = _consistent_document("Ocean Freight")
+    assert invoices._financial_document_needs_ai(arabic) is False
+
+    method = invoices._enrich_financial_documents([arabic, latin], b"pdf", "thc.pdf", extraction_method="hybrid_native_ocr")
+
+    assert relabelled == [[2]]
+    assert ai_reads == []
+    assert method == "deterministic+ai"
+    assert arabic["warnings"] == []
+
+
+def test_unreadable_arabic_labels_leave_a_warning_and_never_fail_the_review(monkeypatch):
+    from app.api.routers import invoices
+
+    monkeypatch.setattr(invoices, "_pdf_page_subset", lambda file_bytes, pages: b"page")
+
+    def failing(*args):
+        raise RuntimeError("model unavailable")
+
+    monkeypatch.setattr(invoices, "_enrich_arabic_charge_labels", failing)
+    document = _consistent_document("غيف رت يمصار")
+
+    method = invoices._enrich_financial_documents([document], b"pdf", "thc.pdf", extraction_method="hybrid_native_ocr")
+
+    assert method == "deterministic"
+    assert len(document["warnings"]) == 1

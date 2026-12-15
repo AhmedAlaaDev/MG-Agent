@@ -1379,7 +1379,14 @@ def _enrich_financial_documents(
         for document in documents
         if scan_only or _financial_document_needs_ai(document)
     ]
-    with ThreadPoolExecutor(max_workers=max(1, min(len(documents_to_enrich), INVOICE_REVIEW_AI_WORKERS))) as executor:
+    # A text layer stores Arabic in visual order, so its numbers are right but its labels are reversed.
+    documents_to_relabel = [
+        document
+        for document in documents
+        if document not in documents_to_enrich and _has_arabic_charge_label(document)
+    ]
+    workers = len(documents_to_enrich) + len(documents_to_relabel)
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, INVOICE_REVIEW_AI_WORKERS))) as executor:
         futures = [
             executor.submit(
                 _enrich_single_financial_document,
@@ -1390,10 +1397,27 @@ def _enrich_financial_documents(
                 prefetched_pages or {},
             )
             for document in documents_to_enrich
+        ] + [
+            executor.submit(_relabel_single_financial_document, document, file_bytes, rotated_pages or set())
+            for document in documents_to_relabel
         ]
         if any(future.result() for future in as_completed(futures)):
             method = "ocr+ai" if scan_only else "deterministic+ai"
     return method
+
+
+def _has_arabic_charge_label(document: Dict[str, Any]) -> bool:
+    return any(re.search(r"[؀-ۿ]", charge.get("description") or "") for charge in document.get("charges") or [])
+
+
+def _relabel_single_financial_document(document: Dict[str, Any], file_bytes: bytes, rotated_pages: set[int]) -> bool:
+    try:
+        _read_arabic_charge_labels(document, file_bytes, rotated_pages)
+        return True
+    except Exception as ai_exc:
+        logger.warning("Arabic charge labels could not be read for source pages %s: %s", document["source_pages"], ai_exc)
+        document["warnings"].append("Arabic charge descriptions could not be read from the page image; check them before posting.")
+        return False
 
 
 def _enrich_single_financial_document(
@@ -1428,11 +1452,16 @@ def _enrich_scanned_document(
     ai_result = normalize_invoice_result(ai_result, _SCANNED_INVOICE_PROMPT, filename=filename, file_bytes=page_bytes)
     ai_document = document_from_invoice_result(ai_result, len(document["source_pages"]))
     _merge_financial_ai_result(document, ai_document)
-    if any(re.search(r"[\u0600-\u06FF]", charge.get("description", "")) for charge in document["charges"]):
-        progress_logger.info("Invoice review Arabic charge labels started: pages=%s", document["source_pages"])
-        labels_started = time.perf_counter()
-        _enrich_arabic_charge_labels(document, page_bytes, document["source_pages"][0] in rotated_pages)
-        progress_logger.info("Invoice review Arabic charge labels finished: pages=%s seconds=%.1f", document["source_pages"], time.perf_counter() - labels_started)
+    if _has_arabic_charge_label(document):
+        _read_arabic_charge_labels(document, file_bytes, rotated_pages)
+
+
+def _read_arabic_charge_labels(document: Dict[str, Any], file_bytes: bytes, rotated_pages: set[int]) -> None:
+    page_bytes = _pdf_page_subset(file_bytes, document["source_pages"])
+    progress_logger.info("Invoice review Arabic charge labels started: pages=%s", document["source_pages"])
+    labels_started = time.perf_counter()
+    _enrich_arabic_charge_labels(document, page_bytes, document["source_pages"][0] in rotated_pages)
+    progress_logger.info("Invoice review Arabic charge labels finished: pages=%s seconds=%.1f", document["source_pages"], time.perf_counter() - labels_started)
 
 
 def _enrich_arabic_charge_labels(document: Dict[str, Any], page_bytes: bytes, rotated: bool) -> None:
