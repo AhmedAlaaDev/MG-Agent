@@ -142,6 +142,9 @@ class _FakeDataverseClient:
         self.patches = []
 
     def get(self, url: str):
+        if url.startswith("mesco_vendors("):
+            # WE-CAN supplier ids come from the Shipping Line match, so they are not Vendor records.
+            return _FakeResponse(status_code=404)
         if url.startswith("xollsp_servicedefinitions"):
             names = {
                 "Admin Fees": "00000000-0000-0000-1000-000000000001",
