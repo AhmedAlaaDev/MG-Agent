@@ -53,6 +53,9 @@ class Settings(BaseSettings):
     # a request above total + overhead before it is read.
     rcl_request_overhead_bytes: int = Field(default=1_000_000, alias="RCL_REQUEST_OVERHEAD_BYTES")
     rcl_extract_workers: int = Field(default=4, alias="RCL_EXTRACT_WORKERS")
+    # Invoice reviews that run at once; the others wait in their queue. One review of an 8-page scan peaks
+    # near 420 MB and three near 900 MB, so more than one at a time overruns the 1 GB container (mem_limit).
+    invoice_review_concurrency: int = Field(default=1, ge=1, alias="INVOICE_REVIEW_CONCURRENCY")
     rcl_document_timeout_seconds: float = Field(default=60.0, gt=0, alias="RCL_DOCUMENT_TIMEOUT_SECONDS")
     rcl_max_concurrent_requests: int = Field(default=8, alias="RCL_MAX_CONCURRENT_REQUESTS")
     rcl_user_max_concurrent_requests: int = Field(default=2, alias="RCL_USER_MAX_CONCURRENT_REQUESTS")

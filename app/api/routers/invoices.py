@@ -9,6 +9,7 @@ import os
 import re
 import tempfile
 import time
+import weakref
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
@@ -124,6 +125,8 @@ _FINANCIAL_REVIEW_JOB_TTL = 15 * 60
 # Reviews in progress in this process; each one holds its PDF in memory.
 _FINANCIAL_REVIEW_ACTIVE_LIMIT = 20
 _FINANCIAL_REVIEW_STORED_LIMIT = 100
+# Reviews that run at once (settings.invoice_review_concurrency), one semaphore per event loop.
+_FINANCIAL_REVIEW_SLOTS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
 # OCR and page rendering are CPU bound, so they run one per CPU
 # (cpus: 2.0 in docker-compose.production.yml). Gemini and Dynamics waits
 # stay outside this pool, so many reviews make progress at once.
@@ -1022,13 +1025,23 @@ def review_jobs_snapshot() -> Dict[str, Any]:
     }
 
 
+def _review_slots() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    slots = _FINANCIAL_REVIEW_SLOTS.get(loop)
+    if slots is None:
+        slots = _FINANCIAL_REVIEW_SLOTS[loop] = asyncio.Semaphore(settings.invoice_review_concurrency)
+    return slots
+
+
 async def _run_financial_review_job(job_id: str, file_bytes: bytes, filename: str) -> None:
     job = _FINANCIAL_REVIEW_JOBS[job_id]
     _REVIEW_JOB.set(job)
     bind_job(job["short_id"])
     upload = UploadFile(file=io.BytesIO(file_bytes), filename=filename)
     try:
-        result = await extract_invoice_documents(upload)
+        # Waits in the "queued" stage until a slot is free, so overlapping uploads cannot exhaust memory.
+        async with _review_slots():
+            result = await extract_invoice_documents(upload)
     except Exception:
         logger.exception("Financial review job failed")
         result = FinancialDocumentsResponse(success=False, error="Document extraction failed. Please retry.")
