@@ -18,6 +18,8 @@ from enum import Enum
 from typing import Any, Dict, List, Literal, NamedTuple, Optional
 from uuid import UUID, uuid4
 
+from requests import HTTPError
+
 logger = logging.getLogger(__name__)
 progress_logger = logging.getLogger("uvicorn.error")
 
@@ -520,6 +522,38 @@ _INVOICE_LINE_TOKEN_PREFIX = "[invoice-line:"
 # 429/5xx under load. A cost line that hits one of these is safe to send again.
 _RETRYABLE_COST_LINE_STATUSES = {404, 409, 412, 429, 500, 502, 503, 504}
 _COST_LINE_RETRY_DELAYS = (1.0, 2.0, 4.0)
+
+
+# Whether a supplier id is a Vendor (mesco_vendor). Ids never change table, so each is read once per process.
+_VENDOR_RECORD_CACHE: Dict[str, bool] = {}
+
+
+def _is_vendor_record(client: Any, record_id: str) -> bool:
+    key = str(record_id).strip().strip("{}").lower()
+    if key in _VENDOR_RECORD_CACHE:
+        return _VENDOR_RECORD_CACHE[key]
+    try:
+        status = getattr(client.get(f"mesco_vendors({key})?$select=mesco_vendorid"), "status_code", None)
+    except HTTPError as exc:
+        status = getattr(exc.response, "status_code", None)
+        if status != 404:
+            raise
+    if status in (200, 404):
+        _VENDOR_RECORD_CACHE[key] = status == 200
+    return status == 200
+
+
+def _invoice_vendor_binding(client: Any, supplier_id: str) -> Dict[str, str]:
+    """The cost line's supplier lookup for a supplier id.
+
+    Since the Vendor migration a cost line's Invoice Vendor is a Vendor (mesco_InvoiceVendor), and the vendor
+    invoice backend reads it there. The review screen sends Vendor ids. The extractor's own supplier matching
+    (Direct Cost Lines, Saco, Globelink, WE-CAN Excel) still finds Shipping Lines; those keep the legacy lookup,
+    which the backend maps to their Vendor.
+    """
+    if _is_vendor_record(client, supplier_id):
+        return {"mesco_InvoiceVendor@odata.bind": f"/mesco_vendors({supplier_id})"}
+    return {"mesco_invoicevendor_shippingline@odata.bind": f"/mesco_shippinglines({supplier_id})"}
 
 
 def _post_cost_line(client: Any, payload: Dict[str, Any]) -> Any:
@@ -2006,7 +2040,7 @@ async def _extract_invoice_once(
                     )
                     payload["transactioncurrencyid@odata.bind"] = f"/transactioncurrencies({item_currency_id})"
                     payload["xollsp_Currency@odata.bind"] = f"/transactioncurrencies({item_currency_id})"
-                    payload["mesco_invoicevendor_shippingline@odata.bind"] = f"/mesco_shippinglines({item_vendor_id})"
+                    payload.update(_invoice_vendor_binding(client, item_vendor_id))
                     if tariff_quote_id:
                         payload["xollsp_TariffQuote@odata.bind"] = f"/xollsp_tariffquotes({tariff_quote_id})"
                     if item_container_id:
@@ -2621,7 +2655,7 @@ async def extract_invoice_multi(
                             payload["transactioncurrencyid@odata.bind"] = f"/transactioncurrencies({item_curr_id})"
                             payload["xollsp_Currency@odata.bind"] = f"/transactioncurrencies({item_curr_id})"
                         if item_vendor_id:
-                            payload["mesco_invoicevendor_shippingline@odata.bind"] = f"/mesco_shippinglines({item_vendor_id})"
+                            payload.update(_invoice_vendor_binding(client, item_vendor_id))
                         if group_tariff_quote_id:
                             payload["xollsp_TariffQuote@odata.bind"] = f"/xollsp_tariffquotes({group_tariff_quote_id})"
                         if item_container_id:
