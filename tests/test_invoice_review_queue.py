@@ -91,3 +91,34 @@ def test_reviews_beyond_the_active_limit_are_refused(monkeypatch):
         assert {job["status"] for job in invoices._FINANCIAL_REVIEW_JOBS.values()} == {"completed"}
 
     asyncio.run(scenario())
+
+
+def test_queued_reviews_run_one_at_a_time_and_all_complete(monkeypatch):
+    """Several uploads at once must not run together: overlapping reviews overran the 1 GB container."""
+    async def scenario():
+        running = {"now": 0, "peak": 0}
+        release = asyncio.Event()
+
+        async def fake_extract(_upload):
+            running["now"] += 1
+            running["peak"] = max(running["peak"], running["now"])
+            await release.wait()
+            running["now"] -= 1
+            return FinancialDocumentsResponse(success=True)
+
+        monkeypatch.setattr(invoices, "extract_invoice_documents", fake_extract)
+        monkeypatch.setattr(invoices, "_FINANCIAL_REVIEW_JOBS", {})
+        monkeypatch.setattr(invoices.settings, "invoice_review_concurrency", 1)
+
+        started = [await invoices.start_financial_review_job(_Upload()) for _ in range(3)]
+        await asyncio.sleep(0.05)
+        jobs = invoices._FINANCIAL_REVIEW_JOBS
+        assert running["now"] == 1
+        assert sorted(jobs[s.job_id]["stage"] for s in started) == ["queued", "queued", "queued"]
+
+        release.set()
+        await asyncio.gather(*invoices._FINANCIAL_REVIEW_TASKS)
+        assert running["peak"] == 1
+        assert {jobs[s.job_id]["status"] for s in started} == {"completed"}
+
+    asyncio.run(scenario())

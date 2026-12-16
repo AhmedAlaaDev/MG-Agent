@@ -27,6 +27,7 @@ Allowed model ids are listed in `app.core.config.GEMINI_MODELS` and exposed at `
 | `MAX_INPUT_CHARS` | `90000` | Legacy text budget (Gemini uses the larger Gemini cap) |
 | `NATIVE_MIN_CHARS` | `600` | Below this, native PDF text is treated as too sparse → OCR |
 | `NATIVE_MIN_FIELD_HITS` | `5` | Label hits required to trust native text |
+| `INVOICE_REVIEW_CONCURRENCY` | `1` | Invoice Upload reviews that run at once; further uploads wait in the queue |
 
 `POST /extract/invoice/documents` uses 200 DPI for scanned-PDF preview OCR to
 keep document segmentation responsive. Other PDF routes use `OCR_DPI`. Gemini
@@ -37,9 +38,13 @@ extraction and polls `GET /extract/invoice/documents/jobs/{job_id}` for the resu
 The existing synchronous `POST /extract/invoice/documents` remains available.
 Jobs run in the single production worker; completed results expire after 15
 minutes, and an in-progress job is lost if the worker restarts.
-Up to 20 reviews run at once; a further upload gets 503 "Document review is
-busy". Within them, OCR and page rendering run two at a time (one per container
-CPU), while Gemini calls and Dynamics lookups run in parallel for every review.
+Up to 20 reviews are accepted; a further upload gets 503 "Document review is
+busy". They run `INVOICE_REVIEW_CONCURRENCY` at a time (default 1) and the rest
+wait in the `queued` stage: one review of an 8-page scan peaks near 420 MB and
+three together near 900 MB, so overlapping reviews overran the 1 GB container
+and restarted it (502 from the proxy, lost jobs). Within a review, OCR and page
+rendering run two at a time (one per container CPU), while Gemini calls and
+Dynamics lookups run in parallel.
 Dynamics reference data loads during OCR, and each review searches its unique
 B/L references four at a time. Gemini calls time out after 5 minutes.
 
