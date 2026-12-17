@@ -1216,9 +1216,20 @@ async def _review_documents(file: UploadFile) -> FinancialDocumentsResponse:
         warnings: List[str] = []
         documents: List[Dict[str, Any]] = []
         method = "deterministic"
+        split_by_gemini = False
         if extracted.get("method") == "no_text_layer" and prefetched_pages:
             documents, ocr_reason = await run_in_threadpool(_documents_from_page_reads, prefetched_pages, file_bytes, filename)
             method = "ai"
+            split_by_gemini = bool(documents)
+            if split_by_gemini:
+                # Gemini found the boundaries. The VAT number, B/L and container still come from the printed text:
+                # measured on the SACO scan, Gemini alone read another VAT number and B/L.
+                note_ocr_reason("scanned_fields_need_printed_text")
+                extracted = await _in_review_cpu_pool(read_with_ocr)
+                raw_text = extracted.get("text", "") or ""
+                rotated = set(((extracted.get("quality") or {}).get("ocr_summary") or {}).get("rotated_pages") or [])
+                documents = await run_in_threadpool(_with_printed_scan_fields, documents, raw_text, file_bytes, rotated)
+                method = "ocr+ai" if raw_text.strip() else "ai"
         else:
             ocr_reason = _TEXT_LAYER_OCR_REASONS.get(extracted.get("method"))
             if ocr_reason is None:
@@ -1261,7 +1272,7 @@ async def _review_documents(file: UploadFile) -> FinancialDocumentsResponse:
             method = "ai"
             warnings.append("Document boundaries were not detected; the AI result is shown as one document.")
             progress_logger.info("Invoice review AI boundary fallback finished: seconds=%.1f", time.perf_counter() - ai_started)
-        elif method != "ai" and filename.lower().endswith(".pdf"):
+        elif not split_by_gemini and filename.lower().endswith(".pdf"):
             progress_logger.info("Invoice review per-document AI enrichment started: documents=%d", len(documents))
             ai_started = time.perf_counter()
             method = await run_in_threadpool(
@@ -1282,6 +1293,8 @@ async def _review_documents(file: UploadFile) -> FinancialDocumentsResponse:
             if printed_currency:
                 document["payable_currency"] = printed_currency
                 document["currency_source"] = "printed amount in words"
+        if split_by_gemini:
+            _flag_repeated_vendor_totals(documents)
 
         _mark_review_stage(job, "dynamics", documents=len(documents))
         client, references, reference_errors, reference_warning = await references_task
@@ -1318,44 +1331,22 @@ async def _review_documents(file: UploadFile) -> FinancialDocumentsResponse:
 # Why a text layer alone cannot give the document boundaries; a method not listed needs no OCR.
 _TEXT_LAYER_OCR_REASONS = {
     "native_partial": "pages_without_text_layer",
-    "no_text_layer": "no_text_layer_beyond_page_read_limit",
+    "no_text_layer": "no_text_layer",
 }
 
 
-def _missing_invoice_field(result: Dict[str, Any]) -> Optional[str]:
-    if not result.get("vendor_invoice_number"):
-        return "invoice_number"
-    if result.get("total_amount") in (None, ""):
-        return "total_amount"
-    if not result.get("line_items"):
-        return "line_items"
-    return None
+def _invoice_text(file_bytes: bytes, filename: str, ocr_dpi: Optional[int] = None) -> Dict[str, Any]:
+    """The PDF's text layer, with OCR only for a PDF that has scanned pages.
 
-
-def _missing_multi_invoice_field(result: Dict[str, Any]) -> Optional[str]:
-    if not result.get("vendor_invoice_number"):
-        return "invoice_number"
-    if not any(group.get("line_items") for group in result.get("groups") or []):
-        return "line_items"
-    return None
-
-
-def _ocr_text_for_missing_fields(
-    file_bytes: bytes,
-    filename: str,
-    extracted: Dict[str, Any],
-    missing_field: Optional[str],
-) -> Optional[str]:
-    """OCR text of a PDF with scanned pages, only when Gemini left a required field empty.
-
-    The text feeds the deterministic repairs that follow; Gemini is not called again. A PDF whose every page has a
-    text layer gains nothing from OCR, so it never runs.
+    Their printed text is evidence Gemini and the deterministic repairs measurably need: without it Gemini misread the
+    container number of the SACO scan. An OCR failure leaves the text layer; Gemini still reads the PDF.
     """
-    if missing_field is None or extracted.get("method") not in _TEXT_LAYER_OCR_REASONS:
-        return None
-    note_ocr_reason(f"required_field_missing:{missing_field}")
-    text = extract_document_text_professionally(file_bytes, filename).get("text") or ""
-    return text if text.strip() else None
+    extracted = extract_document_text_layer(file_bytes, filename)
+    reason = _TEXT_LAYER_OCR_REASONS.get(extracted.get("method"))
+    if reason is None:
+        return extracted
+    note_ocr_reason(reason)
+    return extract_document_text_professionally(file_bytes, filename, ocr_dpi=ocr_dpi)
 
 
 def _in_review_cpu_pool(read: Callable[[], Dict[str, Any]]) -> "asyncio.Future[Dict[str, Any]]":
@@ -1390,10 +1381,72 @@ def _documents_from_page_reads(
         if _gemini_document_incomplete(document):
             return [], "required_fields_missing"
         documents.append(document)
-    for document in documents:
-        if _has_arabic_charge_label(document):
-            _relabel_single_financial_document(document, file_bytes, set())
     return documents, None
+
+
+def _with_printed_scan_fields(
+    documents: List[Dict[str, Any]],
+    ocr_text: str,
+    file_bytes: bytes,
+    rotated_pages: set[int],
+) -> List[Dict[str, Any]]:
+    """Gemini documents of a scan, with the stable fields the printed text gives, as the OCR path merges them.
+
+    Each document's own pages are read with the deterministic rules; their VAT number, B/L and container win over
+    Gemini's, and Gemini's amounts and charges win over theirs (_merge_financial_ai_result). Without OCR text, or when
+    the pages read as several documents, the Gemini document stays and the reviewer is told what to check.
+    """
+    page_texts = dict(_ocr_page_texts(ocr_text))
+    merged_documents = []
+    for ai_document in documents:
+        pages = ai_document["source_pages"]
+        if not page_texts:
+            ai_document["warnings"].append(
+                "OCR was unavailable: the VAT number, B/L and container were read by AI only; check them before posting."
+            )
+            document = ai_document
+        else:
+            printed = extract_financial_documents("\n\n".join(f"--- PAGE {page} ---\n{page_texts.get(page, '')}" for page in pages))
+            if len(printed) == 1:
+                document = printed[0]
+                _merge_financial_ai_result(document, ai_document)
+                document["source_pages"] = pages
+            else:
+                document = ai_document
+                if printed:
+                    document["warnings"].append("The printed text of these pages reads as several documents; check the split before posting.")
+        if _has_arabic_charge_label(document):
+            _relabel_single_financial_document(document, file_bytes, rotated_pages)
+        merged_documents.append(document)
+    return merged_documents
+
+
+def _flag_repeated_vendor_totals(documents: List[Dict[str, Any]]) -> None:
+    """Pages from one vendor with one total are often an invoice and its receipt (measured: a binder held both).
+
+    Both stay, as separate printed documents; the later one tells the reviewer to post only one of them.
+    """
+    first_pages: Dict[tuple, List[int]] = {}
+    for document in documents:
+        vat = re.sub(r"\D", "", str(document.get("vendor_vat_number") or ""))
+        total = to_decimal(document.get("payable_amount"))
+        if not vat or total is None:
+            continue
+        key = (vat, total, str(document.get("payable_currency") or "").upper())
+        if key not in first_pages:
+            first_pages[key] = document["source_pages"]
+            continue
+        pages = ", ".join(str(page) for page in first_pages[key])
+        document["warnings"].append(
+            f"Same vendor VAT number and total as the document on page {pages}: it may be a receipt or copy of the same "
+            "invoice. Post only one of them."
+        )
+        document["requires_review"] = True
+
+
+def _ocr_page_texts(ocr_text: str) -> List[tuple[int, str]]:
+    parts = re.split(r"--- PAGE (\d+) ---\n", ocr_text)
+    return [(int(parts[index]), parts[index + 1]) for index in range(1, len(parts) - 1, 2)]
 
 
 def _pages_by_printed_reference(reads: Dict[int, Dict[str, Any]]) -> Optional[List[List[int]]]:
@@ -1553,8 +1606,9 @@ def _printed_amount_words_currency(raw_text: str, source_pages: List[int]) -> Op
         if int(sections[index]) not in source_pages:
             continue
         for line in sections[index + 1].splitlines():
+            # "LE" / "L.E" is the printed abbreviation of the Egyptian pound; capitals only, so "le" in a word cannot match.
             match = re.search(
-                r"\b(?:only|amount\s+in\s+words?)\b.{0,160}\b(euros?|dollars?|egyptian\s+pounds?)\b",
+                r"\b(?:only|amount\s+in\s+words?)\b.{0,160}\b(euros?|dollars?|egyptian\s+pounds?|(?-i:L\.?E))\b",
                 line,
                 flags=re.IGNORECASE,
             )
@@ -1897,9 +1951,8 @@ async def _extract_invoice_once(
             return InvoiceExtractResponse(success=False, error=str(reviewed_exc))
 
         raw_text = ""
-        extracted: Dict[str, Any] = {}
         if reviewed_data is None:
-            extracted = extract_document_text_layer(file_bytes, filename)
+            extracted = _invoice_text(file_bytes, filename)
             note_extraction_method(extracted.get("method"))
             raw_text = extracted.get("text", "")
             if not raw_text.strip():
@@ -1910,15 +1963,8 @@ async def _extract_invoice_once(
         elif str(filename or "").lower().endswith(".pdf"):
             review_pages = _reviewed_pdf_pages(file_bytes, reviewed_data)
             reviewed_bytes = _pdf_page_subset(file_bytes, review_pages) if review_pages else file_bytes
-            # The operation scope check below reads the printed text, so scanned pages still need OCR here.
-            extracted = extract_document_text_layer(reviewed_bytes, filename)
-            if extracted.get("method") in _TEXT_LAYER_OCR_REASONS:
-                note_ocr_reason("scope_check_needs_scanned_page_text")
-                extracted = extract_document_text_professionally(
-                    reviewed_bytes,
-                    filename,
-                    ocr_dpi=INVOICE_REVIEW_OCR_DPI,
-                )
+            # The operation scope check below reads the printed text of these pages.
+            extracted = _invoice_text(reviewed_bytes, filename, ocr_dpi=INVOICE_REVIEW_OCR_DPI)
             raw_text = extracted.get("text", "") or ""
 
         if reviewed_data is not None:
@@ -1926,9 +1972,6 @@ async def _extract_invoice_once(
         else:
             with llm_request_overrides(provider_val, model_val):
                 extracted_data = extract_invoice_with_llm(raw_text, file_bytes=file_bytes, filename=filename)
-            raw_text = _ocr_text_for_missing_fields(
-                file_bytes, filename, extracted, _missing_invoice_field(extracted_data)
-            ) or raw_text
 
             # Normalize the server-side Gemini response before lookup mapping.
             extracted_data = normalize_invoice_result(
@@ -2354,7 +2397,6 @@ async def extract_invoice_multi(
         file_bytes = None
         filename = "uploaded_invoice.pdf"
         extracted_data = None
-        extracted: Dict[str, Any] = {}
         is_excel_invoice = False
         if file:
             file_bytes = await file.read()
@@ -2365,7 +2407,7 @@ async def extract_invoice_multi(
                 extracted_data = _extract_wecan_excel_invoice(file_bytes, filename)
                 raw_text = ""
             else:
-                extracted = extract_document_text_layer(file_bytes, filename)
+                extracted = _invoice_text(file_bytes, filename)
                 note_extraction_method(extracted.get("method"))
                 raw_text = extracted.get("text", "")
                 if not raw_text.strip():
@@ -2386,10 +2428,6 @@ async def extract_invoice_multi(
         if extracted_data is None:
             with llm_request_overrides(provider_val, model_val):
                 extracted_data = extract_multi_invoice_with_llm(raw_text, file_bytes=file_bytes, filename=filename)
-            # The deterministic house-table grouping below reads printed text; scanned pages need OCR for it.
-            raw_text = _ocr_text_for_missing_fields(
-                file_bytes, filename, extracted, _missing_multi_invoice_field(extracted_data)
-            ) or raw_text
 
         vendor_name = extracted_data.get("vendor_name")
         vendor_invoice_number = extracted_data.get("vendor_invoice_number")

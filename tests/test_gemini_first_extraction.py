@@ -186,29 +186,75 @@ def test_missing_tesseract_leaves_gross_weight_empty_and_renders_one_page(monkey
 
 # --- Invoice review: Gemini-first boundaries ----------------------------------------------------------------------
 
-def test_a_scan_of_three_invoices_is_split_by_gemini_without_ocr(review):
-    reads = {(1,): _invoice_read("INV-1"), (2,): _invoice_read("INV-2", "250.00", "EUR"), (3,): _invoice_read("INV-3")}
+def _ocr_of_pages(pages):
+    """Fake OCR of a scan: one printed invoice per page, with the VAT and B/L the printed text gives."""
+    def fake_ocr(*_args, **_kwargs):
+        text = "\n\n".join(f"--- PAGE {page} ---\nPRINTED {page}" for page in pages)
+        return {"method": "ocr", "text": text, "quality": {"page_count": len(pages), "ocr_summary": {"rotated_pages": []}}}
+    return fake_ocr
 
-    response, calls = review(_pdf([None, None, None]), reads)
 
-    assert response.success and response.extraction_method == "ai"
-    assert [(d["document_reference"], d["source_pages"]) for d in response.documents] == [
-        ("INV-1", [1]), ("INV-2", [2]), ("INV-3", [3]),
-    ]
+def _printed_documents(text):
+    """Deterministic rules on fake OCR text: the stable fields printed on each page."""
+    pages = [int(page) for page in __import__("re").findall(r"--- PAGE (\d+) ---", text)]
+    return [{
+        "document_reference": f"PRINTED-{pages[0]}", "source_pages": pages, "vendor_vat_number": "297923900",
+        "bill_of_lading": "GCHAM26070744", "container_number": "TEMU5391541", "payable_amount": "1.00",
+        "payable_currency": None, "subtotal": None, "tax_amount": None, "charges": [], "warnings": [],
+        "document_type": "vendor_invoice",
+    }]
+
+
+def test_a_scan_is_split_by_gemini_and_takes_printed_vat_and_bl_from_ocr(review, monkeypatch):
+    reads = {
+        (1,): {**_invoice_read("INV-1"), "vendor_vat_number": "533-537-096", "master_bl_number": "IM26080349"},
+        (2,): _invoice_read("INV-2", "250.00", "EUR"),
+        (3,): _invoice_read("INV-3"),
+    }
+    monkeypatch.setattr(invoices, "extract_financial_documents", _printed_documents)
+
+    response, calls = review(_pdf([None, None, None]), reads, ocr=_ocr_of_pages([1, 2, 3]))
+
+    assert response.success and response.extraction_method == "ocr+ai"
+    assert [d["source_pages"] for d in response.documents] == [[1], [2], [3]]
+    # Printed stable fields win over Gemini's; Gemini's amounts win over the printed text's.
+    assert {d["vendor_vat_number"] for d in response.documents} == {"297923900"}
+    assert {d["bill_of_lading"] for d in response.documents} == {"GCHAM26070744"}
     assert [d["payable_amount"] for d in response.documents] == ["100.00", "250.00", "100.00"]
-    assert [d["payable_currency"] for d in response.documents] == ["USD", "EUR", "USD"]
     assert sorted(calls["page_reads"]) == [[1], [2], [3]]
 
 
-def test_pages_printing_one_reference_become_one_document_read_together(review):
+def test_a_scan_without_ocr_keeps_gemini_documents_and_says_what_to_check(review, monkeypatch):
+    def unavailable_ocr(*_args, **_kwargs):
+        return {"method": "native_no_ocr", "text": "", "quality": {"ocr_error": "TesseractNotFoundError: missing"}}
+
+    reads = {(1,): _invoice_read("INV-1"), (2,): _invoice_read("INV-2")}
+
+    response, _calls = review(_pdf([None, None]), reads, ocr=unavailable_ocr)
+
+    assert response.extraction_method == "ai"
+    assert [d["document_reference"] for d in response.documents] == ["INV-1", "INV-2"]
+    assert all(any("read by AI only" in w for w in d["warnings"]) for d in response.documents)
+
+
+def test_pages_printing_one_reference_become_one_document_read_together(review, monkeypatch):
     reads = {(1,): _invoice_read("INV-7"), (2,): _invoice_read("INV 7"), (1, 2): _invoice_read("INV-7", "180.00")}
+    monkeypatch.setattr(invoices, "extract_financial_documents", _printed_documents)
 
-    response, calls = review(_pdf([None, None]), reads)
+    response, calls = review(_pdf([None, None]), reads, ocr=_ocr_of_pages([1, 2]))
 
-    assert [(d["document_reference"], d["source_pages"], d["payable_amount"]) for d in response.documents] == [
-        ("INV-7", [1, 2], "180.00"),
-    ]
+    assert [(d["source_pages"], d["payable_amount"]) for d in response.documents] == [([1, 2], "180.00")]
     assert sorted(calls["page_reads"]) == [[1], [1, 2], [2]]
+
+
+def test_printed_text_reading_as_several_documents_is_flagged_not_merged(review, monkeypatch):
+    reads = {(1,): _invoice_read("INV-1")}
+    monkeypatch.setattr(invoices, "extract_financial_documents", lambda text: _printed_documents(text) * 2)
+
+    response, _calls = review(_pdf([None]), reads, ocr=_ocr_of_pages([1]))
+
+    assert [d["document_reference"] for d in response.documents] == ["INV-1"]
+    assert any("several documents" in w for w in response.documents[0]["warnings"])
 
 
 @pytest.mark.parametrize("reads, reason", [
@@ -271,28 +317,22 @@ def test_diagnostics_count_gemini_requests_made_in_pool_threads():
     assert set(snapshot) == {"method", "ocr_used", "ocr_runs", "ocr_fallback_reason", "gemini_requests", "duration_ms"}
 
 
-# --- Single and multi-invoice routes: OCR only for a scan Gemini could not complete ------------------------------
+# --- Single and multi-invoice routes: OCR only for scanned pages ---------------------------------------------------
 
-def test_invoice_ocr_runs_only_for_scanned_pages_with_a_missing_field(monkeypatch):
+def test_invoice_text_ocrs_only_a_pdf_with_scanned_pages(monkeypatch):
     ocr_calls = []
-    monkeypatch.setattr(invoices, "extract_document_text_professionally", lambda *_a, **_k: ocr_calls.append(1) or {"text": "OCR TEXT"})
-    complete = _invoice_read("INV-1")
 
-    text_pdf = {"method": "native"}
-    scanned = {"method": "no_text_layer"}
+    def fake_ocr(*_args, **_kwargs):
+        ocr_calls.append(1)
+        return {"method": "ocr", "text": "OCR TEXT"}
 
-    assert invoices._ocr_text_for_missing_fields(b"%PDF", "a.pdf", text_pdf, invoices._missing_invoice_field({})) is None
-    assert invoices._ocr_text_for_missing_fields(b"%PDF", "a.pdf", scanned, invoices._missing_invoice_field(complete)) is None
+    monkeypatch.setattr(invoices, "extract_document_text_professionally", fake_ocr)
+
+    assert invoices._invoice_text(_pdf([INVOICE_TEXT]), "a.pdf")["method"] == "native"
     assert ocr_calls == []
-    missing_total = {**complete, "total_amount": None}
-    assert invoices._ocr_text_for_missing_fields(b"%PDF", "a.pdf", scanned, invoices._missing_invoice_field(missing_total)) == "OCR TEXT"
-    assert ocr_calls == [1]
-
-
-def test_multi_invoice_needs_an_invoice_number_and_grouped_lines():
-    assert invoices._missing_multi_invoice_field({"vendor_invoice_number": "D 1", "groups": [{"line_items": [{}]}]}) is None
-    assert invoices._missing_multi_invoice_field({"vendor_invoice_number": "D 1", "groups": [{"line_items": []}]}) == "line_items"
-    assert invoices._missing_multi_invoice_field({"groups": [{"line_items": [{}]}]}) == "invoice_number"
+    assert invoices._invoice_text(_pdf([INVOICE_TEXT, None]), "a.pdf")["text"] == "OCR TEXT"
+    assert invoices._invoice_text(_pdf([None]), "a.pdf")["text"] == "OCR TEXT"
+    assert ocr_calls == [1, 1]
 
 
 def test_a_text_pdf_without_known_boundaries_goes_to_gemini_whole_not_to_ocr(review, monkeypatch):
@@ -314,3 +354,26 @@ def test_a_text_pdf_without_known_boundaries_goes_to_gemini_whole_not_to_ocr(rev
     assert response.extraction_method == "ai"
     assert [d["document_reference"] for d in response.documents] == ["INV-1001"]
     assert response.warnings == ["Document boundaries were not detected; the AI result is shown as one document."]
+
+
+def test_a_receipt_with_the_invoices_vendor_and_total_is_kept_and_flagged(review, monkeypatch):
+    receipt = {**_invoice_read("P/ALEX/4238", "342.00", "EGP"), "vendor_vat_number": "297923900"}
+    invoice = {**_invoice_read("15441", "342.00", "EGP"), "vendor_vat_number": "297-923-900"}
+    other = {**_invoice_read("WRH 08345", "342.00", "EGP"), "vendor_vat_number": "331548763"}
+
+    response, _calls = review(_pdf([None, None, None]), {(1,): receipt, (2,): invoice, (3,): other}, ocr=lambda *_a, **_k: {
+        "method": "native_no_ocr", "text": "", "quality": {}})
+
+    assert [d["document_reference"] for d in response.documents] == ["P/ALEX/4238", "15441", "WRH 08345"]
+    flagged = [d["document_reference"] for d in response.documents if any("Post only one" in w for w in d["warnings"])]
+    assert flagged == ["15441"]
+
+
+@pytest.mark.parametrize("line, currency", [
+    ("Only (eight thousand four hundred seventeen) LE 8416.79", "EGP"),
+    ("Only (three hundred forty two) L.E", "EGP"),
+    ("Only two hundred twenty Euros", "EUR"),
+    ("Only the sale of goods", None),
+])
+def test_amount_in_words_reads_the_printed_egyptian_pound_abbreviation(line, currency):
+    assert invoices._printed_amount_words_currency(f"--- PAGE 1 ---\n{line}", [1]) == currency

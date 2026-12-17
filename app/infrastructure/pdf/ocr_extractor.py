@@ -61,14 +61,6 @@ def _page_image(page: fitz.Page, dpi: int) -> Image.Image:
     return Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
 
 
-def render_pdf_pages(pdf_bytes: bytes, dpi: int = 300) -> List[Image.Image]:
-    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    try:
-        return [_page_image(page, dpi) for page in doc]
-    finally:
-        doc.close()
-
-
 def preprocess_for_ocr(image: Image.Image) -> Image.Image:
     gray = ImageOps.grayscale(image)
     gray = ImageOps.autocontrast(gray)

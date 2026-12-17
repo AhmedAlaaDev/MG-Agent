@@ -63,10 +63,6 @@ def track_extraction() -> Iterator[ExtractionDiagnostics]:
         _CURRENT.reset(token)
 
 
-def current_diagnostics() -> Optional[ExtractionDiagnostics]:
-    return _CURRENT.get()
-
-
 def count_gemini_request() -> None:
     diagnostics = _CURRENT.get()
     if diagnostics is not None:
