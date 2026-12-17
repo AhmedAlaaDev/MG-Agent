@@ -20,6 +20,7 @@ from app.infrastructure.pdf.parsers.pdf_standard_master_bl import (
     parse_standard_master_bl,
     standard_master_bl_gaps,
 )
+from app.infrastructure.pdf.pdf_extractor import PDF_WITHOUT_TEXT_PLACEHOLDER
 from app.infrastructure.spreadsheet.spreadsheet_extractor import extract_document_text_professionally
 from app.domain.rules.validator import validate_and_correct
 
@@ -113,6 +114,9 @@ def process_pdf_bytes(
         extracted = extract_document_text_professionally(file_bytes, name)
         raw_text = extracted.get("text", "")
         extraction_quality: Dict[str, Any] = dict(extracted.get("quality") or {})
+        if not raw_text.strip() and extraction_quality.get("ocr_error"):
+            # OCR was unavailable for a PDF without a text layer: Gemini reads the original PDF.
+            raw_text = PDF_WITHOUT_TEXT_PLACEHOLDER
 
         if not raw_text.strip():
             elapsed = int((time.perf_counter() - started) * 1000)

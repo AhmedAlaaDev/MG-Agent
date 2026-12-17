@@ -11,6 +11,7 @@ import pytesseract
 from PIL import Image, ImageOps
 
 from app.core.config import settings
+from app.infrastructure.observability.extraction_diagnostics import count_ocr_run
 from app.infrastructure.pdf.pdf_extractor import normalize_text
 
 _HEADER_END_FRACTION = 0.28
@@ -19,6 +20,9 @@ _SPARSE_OCR_WORD_THRESHOLD = 40
 _SPARSE_OCR_CONFIDENCE_THRESHOLD = 45
 # Production runs on 2 CPUs; more Tesseract processes only add memory and context switches.
 _OCR_PAGE_WORKERS = 2
+# One Tesseract pass on a 200-360 DPI page takes a few seconds; a hung process must not hold the request.
+# pytesseract raises RuntimeError("Tesseract process timeout") past this.
+TESSERACT_TIMEOUT_SECONDS = 60
 
 
 if settings.tesseract_cmd:
@@ -79,6 +83,7 @@ def _ocr_text(image: Image.Image, psm: int) -> str:
         image,
         lang=settings.tesseract_lang,
         config=f"--oem 3 --psm {psm}",
+        timeout=TESSERACT_TIMEOUT_SECONDS,
     )
 
 
@@ -134,6 +139,7 @@ def _ocr_pass(image: Image.Image, psm: int) -> OcrPassResult:
         lang=settings.tesseract_lang,
         config=f"--oem 3 --psm {psm}",
         output_type=pytesseract.Output.DICT,
+        timeout=TESSERACT_TIMEOUT_SECONDS,
     )
     lines = _ocr_line_records(data)
     word_count, average_confidence = _ocr_confidence(data)
@@ -231,6 +237,7 @@ def ocr_page(image: Image.Image, page_no: int) -> OcrPageResult:
 
 
 def ocr_pdf(pdf_bytes: bytes, dpi: Optional[int] = None) -> Dict[str, Any]:
+    count_ocr_run()
     dpi = dpi if dpi is not None else settings.ocr_dpi
     # Each page runs its own Tesseract process, so pages are read side by side. A page is rendered only when a
     # worker is free: rendering every page first held ~12 MB per page at 200 DPI plus its OCR copies, and a

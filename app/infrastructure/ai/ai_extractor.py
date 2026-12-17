@@ -7,6 +7,7 @@ logger = logging.getLogger(__name__)
 
 from app.core.config import settings
 from app.core.llm_context import effective_llm_model, effective_llm_provider, uses_gemini  # noqa: F401
+from app.infrastructure.observability.extraction_diagnostics import count_gemini_request
 from app.infrastructure.pdf.pdf_extractor import normalize_text
 
 def _bl_record_properties() -> Dict[str, Any]:
@@ -602,6 +603,7 @@ def _call_gemini_json(
         max_retries = 3
         for attempt in range(max_retries):
             try:
+                count_gemini_request()
                 return client.models.generate_content(
                     model=effective_llm_model(),
                     contents=payload,
