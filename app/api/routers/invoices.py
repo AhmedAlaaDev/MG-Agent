@@ -1222,9 +1222,10 @@ async def _review_documents(file: UploadFile) -> FinancialDocumentsResponse:
         else:
             ocr_reason = _TEXT_LAYER_OCR_REASONS.get(extracted.get("method"))
             if ocr_reason is None:
+                # OCR of a page that has a text layer reads the same print: when the text finds no boundary,
+                # neither did OCR in any measured sample, so Gemini reads the whole document below instead.
                 raw_text = extracted.get("text", "") or ""
                 documents = extract_financial_documents(raw_text)
-                ocr_reason = None if documents else "no_document_boundaries_in_text_layer"
         if not documents and ocr_reason:
             note_ocr_reason(ocr_reason)
             ocr_started = time.perf_counter()

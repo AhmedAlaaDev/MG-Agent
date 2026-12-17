@@ -293,3 +293,24 @@ def test_multi_invoice_needs_an_invoice_number_and_grouped_lines():
     assert invoices._missing_multi_invoice_field({"vendor_invoice_number": "D 1", "groups": [{"line_items": [{}]}]}) is None
     assert invoices._missing_multi_invoice_field({"vendor_invoice_number": "D 1", "groups": [{"line_items": []}]}) == "line_items"
     assert invoices._missing_multi_invoice_field({"groups": [{"line_items": [{}]}]}) == "invoice_number"
+
+
+def test_a_text_pdf_without_known_boundaries_goes_to_gemini_whole_not_to_ocr(review, monkeypatch):
+    monkeypatch.setattr(ocr_extractor, "ocr_pdf", _no_ocr)
+    monkeypatch.setattr(invoices, "extract_financial_documents", lambda _text: [])
+    seen = {}
+
+    def whole_document_read(text, file_bytes=None, filename=None):
+        seen["text"] = text
+        return _invoice_read("INV-1001")
+
+    from app.infrastructure.ai import ai_extractor
+
+    monkeypatch.setattr(ai_extractor, "extract_invoice_with_llm", whole_document_read)
+
+    response, _calls = review(_pdf([INVOICE_TEXT]), {})
+
+    assert "INV-1001" in seen["text"]
+    assert response.extraction_method == "ai"
+    assert [d["document_reference"] for d in response.documents] == ["INV-1001"]
+    assert response.warnings == ["Document boundaries were not detected; the AI result is shown as one document."]

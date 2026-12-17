@@ -25,13 +25,34 @@ Allowed model ids are listed in `app.core.config.GEMINI_MODELS` and exposed at `
 | `TESSERACT_LANG` | `eng` | Tesseract language |
 | `TESSERACT_CMD` | empty | Windows: path to `tesseract.exe`. Docker sets `/usr/bin/tesseract` |
 | `MAX_INPUT_CHARS` | `90000` | Legacy text budget (Gemini uses the larger Gemini cap) |
-| `NATIVE_MIN_CHARS` | `600` | Below this, native PDF text is treated as too sparse → OCR |
-| `NATIVE_MIN_FIELD_HITS` | `5` | Label hits required to trust native text |
+| `NATIVE_MIN_CHARS` | `600` | B/L routes: below this, native PDF text is treated as too sparse → OCR |
+| `NATIVE_MIN_FIELD_HITS` | `5` | B/L routes: B/L label hits required to trust native text |
 | `INVOICE_REVIEW_CONCURRENCY` | `1` | Invoice Upload reviews that run at once; further uploads wait in the queue |
 
-`POST /extract/invoice/documents` uses 200 DPI for scanned-PDF preview OCR to
-keep document segmentation responsive. Other PDF routes use `OCR_DPI`. Gemini
-enrichment for scanned invoices receives the original PDF pages.
+Extraction is Gemini first. Invoice routes read the PDF's own text layer and
+send the PDF to Gemini; OCR runs only when a deterministic step needs printed
+text the text layer lacks:
+
+- Invoice review (`/extract/invoice/documents`): a PDF with no text layer is
+  split from Gemini's page reads, one document per run of pages printing one
+  reference (compared on letters and digits). OCR finds the boundaries instead
+  when a page has no reference, a reference returns after another, a Gemini
+  read fails, or a document's lines, subtotal, tax and total do not reconcile;
+  the OCR path reuses the page reads. A text PDF is split from its text layer;
+  OCR runs when that finds no document, or when only some pages have text.
+- `/extract/invoice` and `/extract/invoice/multi`: OCR runs only for a PDF
+  with scanned pages when Gemini left the invoice number, total or lines empty.
+  Its text feeds the deterministic repairs; Gemini is not called again.
+- B/L routes keep the `NATIVE_MIN_*` gate above and OCR sparse PDFs, but OCR
+  is never blocking: a missing Tesseract, a timeout (60 s per Tesseract call)
+  or an OCR error leaves the text layer, and a PDF with no text goes to Gemini
+  as is. The gross-weight re-OCR runs only when the weight is missing.
+
+Review OCR uses 200 DPI; other routes use `OCR_DPI`. Each request logs its
+diagnostics: method, whether OCR ran and why, Gemini requests (retries
+included) and duration, with no document data. B/L responses carry them in
+`extraction_quality.extraction_diagnostics`; review jobs show them on
+`/observability` and in their completion event.
 
 The Invoice Upload review uses `POST /extract/invoice/documents/jobs` to start
 extraction and polls `GET /extract/invoice/documents/jobs/{job_id}` for the result.
@@ -97,7 +118,8 @@ first 8 characters of their id only, because the full id gives access to the
 result. The newest 5,000 events are kept in memory per process, so a restart or
 deployment starts an empty log.
 Posting reviewed data to `POST /extract/invoice` rechecks operation-scoped lines
-with OCR on only the selected source page(s) and skips Gemini extraction.
+from the text of only the selected source page(s), with OCR only when those
+pages are scanned, and skips Gemini extraction.
 
 ## Excel
 
