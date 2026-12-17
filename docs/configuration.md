@@ -37,14 +37,20 @@ The Invoice Upload review uses `POST /extract/invoice/documents/jobs` to start
 extraction and polls `GET /extract/invoice/documents/jobs/{job_id}` for the result.
 The existing synchronous `POST /extract/invoice/documents` remains available.
 Jobs run in the single production worker; completed results expire after 15
-minutes, and an in-progress job is lost if the worker restarts.
+minutes, and an in-progress job is lost if the worker restarts. The Invoice
+Upload screen waits through a restart (502/503/504 or no response) for up to 3
+minutes, and starts a review again once if the restart forgot it.
 Up to 20 reviews are accepted; a further upload gets 503 "Document review is
 busy". They run `INVOICE_REVIEW_CONCURRENCY` at a time (default 1) and the rest
 wait in the `queued` stage: one review of an 8-page scan peaks near 420 MB and
 three together near 900 MB, so overlapping reviews overran the 1 GB container
 and restarted it (502 from the proxy, lost jobs). Within a review, OCR and page
 rendering run two at a time (one per container CPU), while Gemini calls and
-Dynamics lookups run in parallel.
+Dynamics lookups run in parallel. OCR renders a page only when a reader is free
+and clears MuPDF's image cache after each page, so its memory does not grow
+with page count. Before this, rendering every page first pushed one 20-page scan
+past 1 GB on its own. Measured in a 1 GB container: the OCR step peaks near
+450 MB for 8 pages and 490 MB for 20, and returns to about 160 MB afterwards.
 Dynamics reference data loads during OCR, and each review searches its unique
 B/L references four at a time. Gemini calls time out after 5 minutes.
 
