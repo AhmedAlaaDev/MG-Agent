@@ -1,6 +1,7 @@
 import os
 import re
-from concurrent.futures import ThreadPoolExecutor
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -10,6 +11,7 @@ import pytesseract
 from PIL import Image, ImageOps
 
 from app.core.config import settings
+from app.infrastructure.observability.extraction_diagnostics import count_ocr_run
 from app.infrastructure.pdf.pdf_extractor import normalize_text
 
 _HEADER_END_FRACTION = 0.28
@@ -18,6 +20,9 @@ _SPARSE_OCR_WORD_THRESHOLD = 40
 _SPARSE_OCR_CONFIDENCE_THRESHOLD = 45
 # Production runs on 2 CPUs; more Tesseract processes only add memory and context switches.
 _OCR_PAGE_WORKERS = 2
+# One Tesseract pass on a 200-360 DPI page takes a few seconds; a hung process must not hold the request.
+# pytesseract raises RuntimeError("Tesseract process timeout") past this.
+TESSERACT_TIMEOUT_SECONDS = 60
 
 
 if settings.tesseract_cmd:
@@ -50,17 +55,10 @@ class OcrPassResult:
     average_confidence: float
 
 
-def render_pdf_pages(pdf_bytes: bytes, dpi: int = 300) -> List[Image.Image]:
-    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    pages: List[Image.Image] = []
+def _page_image(page: fitz.Page, dpi: int) -> Image.Image:
     zoom = dpi / 72.0
-    try:
-        for page in doc:
-            pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
-            pages.append(Image.frombytes("RGB", [pix.width, pix.height], pix.samples))
-    finally:
-        doc.close()
-    return pages
+    pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+    return Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
 
 
 def preprocess_for_ocr(image: Image.Image) -> Image.Image:
@@ -77,6 +75,7 @@ def _ocr_text(image: Image.Image, psm: int) -> str:
         image,
         lang=settings.tesseract_lang,
         config=f"--oem 3 --psm {psm}",
+        timeout=TESSERACT_TIMEOUT_SECONDS,
     )
 
 
@@ -132,6 +131,7 @@ def _ocr_pass(image: Image.Image, psm: int) -> OcrPassResult:
         lang=settings.tesseract_lang,
         config=f"--oem 3 --psm {psm}",
         output_type=pytesseract.Output.DICT,
+        timeout=TESSERACT_TIMEOUT_SECONDS,
     )
     lines = _ocr_line_records(data)
     word_count, average_confidence = _ocr_confidence(data)
@@ -229,14 +229,28 @@ def ocr_page(image: Image.Image, page_no: int) -> OcrPageResult:
 
 
 def ocr_pdf(pdf_bytes: bytes, dpi: Optional[int] = None) -> Dict[str, Any]:
-    images = render_pdf_pages(
-        pdf_bytes,
-        dpi=dpi if dpi is not None else settings.ocr_dpi,
-    )
-    # Each page runs its own Tesseract process, so pages are read side by side; map keeps page order.
-    workers = max(1, min(_OCR_PAGE_WORKERS, len(images)))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        results = list(pool.map(ocr_page, images, range(1, len(images) + 1)))
+    count_ocr_run()
+    dpi = dpi if dpi is not None else settings.ocr_dpi
+    # Each page runs its own Tesseract process, so pages are read side by side. A page is rendered only when a
+    # worker is free: rendering every page first held ~12 MB per page at 200 DPI plus its OCR copies, and a
+    # 20-page scan overran the 1 GB container on its own.
+    free_workers = threading.BoundedSemaphore(_OCR_PAGE_WORKERS)
+    futures: List["Future[OcrPageResult]"] = []
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    try:
+        with ThreadPoolExecutor(max_workers=_OCR_PAGE_WORKERS) as pool:
+            for page_no, page in enumerate(doc, start=1):
+                free_workers.acquire()
+                image = _page_image(page, dpi)
+                # MuPDF keeps decoded scan images in a process-wide cache of up to 256 MB. Each page is
+                # rendered once, so the cache only held memory (measured: ~220 MB left after a 20-page scan).
+                fitz.TOOLS.store_shrink(100)
+                future = pool.submit(ocr_page, image, page_no)
+                future.add_done_callback(lambda _: free_workers.release())
+                futures.append(future)
+    finally:
+        doc.close()
+    results = [future.result() for future in futures]
     merged = "\n\n".join(f"--- PAGE {r.page} ---\n{r.text}" for r in results)
     avg = round(sum(r.average_confidence for r in results) / len(results), 2) if results else 0.0
     return {

@@ -43,6 +43,8 @@ from app.application.invoice_dataverse_mapper import (
 from app.infrastructure.dataverse.field_limits import cap_nested_payload
 
 from app.infrastructure.spreadsheet.spreadsheet_extractor import extract_document_text_professionally
+from app.infrastructure.observability.extraction_diagnostics import ExtractionDiagnostics, track_extraction
+from app.infrastructure.pdf.pdf_extractor import PDF_WITHOUT_TEXT_PLACEHOLDER
 from app.infrastructure.ai.ai_extractor import MULTI_BL_JSON_SCHEMA, SYSTEM_PROMPT, extract_with_azure_openai
 from app.application.document_parser import parse_document_intelligently
 from app.application.pdf_batch_processor import process_pdf_bytes
@@ -883,15 +885,29 @@ async def _extract_file_inner(
     from app.domain.rules.custom_business_rules import use_custom_rules
 
     try:
-        with use_custom_rules(apply_custom_rules):
-            return await _extract_file_inner_impl(
+        with use_custom_rules(apply_custom_rules), track_extraction() as diagnostics:
+            response = await _extract_file_inner_impl(
                 file,
                 bl_type=bl_type,
                 post_to_dataverse=post_to_dataverse,
                 download=download,
             )
+            _attach_diagnostics(response, diagnostics)
+            return response
     except Exception as exc:
         return ExtractResponse(success=False, error=str(exc))
+
+
+def _attach_diagnostics(response: Any, diagnostics: ExtractionDiagnostics) -> None:
+    """Adds method, OCR use and Gemini requests to extraction_quality; no document data."""
+    if not isinstance(response, ExtractResponse):
+        return
+    quality = response.extraction_quality if isinstance(response.extraction_quality, dict) else {}
+    diagnostics.method = diagnostics.method or quality.get("source_extraction_method") or quality.get("parser_mode")
+    snapshot = diagnostics.snapshot()
+    logger.info("B/L extraction diagnostics: %s", snapshot)
+    if response.extraction_quality is not None:
+        response.extraction_quality["extraction_diagnostics"] = snapshot
 
 
 async def _extract_file_inner_impl(
@@ -910,7 +926,10 @@ async def _extract_file_inner_impl(
         records = extracted.get("records", [])
 
         if not raw_text.strip():
-            return ExtractResponse(success=False, error="No text extracted from file.")
+            if not str(file.filename or "").lower().endswith(".pdf"):
+                return ExtractResponse(success=False, error="No text extracted from file.")
+            # No text layer and no OCR text: Gemini reads the original PDF.
+            raw_text = PDF_WITHOUT_TEXT_PLACEHOLDER
 
         extracted["filename"] = file.filename
 

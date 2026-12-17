@@ -26,23 +26,23 @@ def _documents(_raw_text):
 
 @pytest.fixture
 def review_stubs(monkeypatch):
-    calls = {"ocr_peak": 0, "ocr_running": 0, "matched": []}
+    calls = {"read_peak": 0, "read_running": 0, "matched": []}
     lock = threading.Lock()
 
-    def fake_ocr(*_args, **_kwargs):
+    def fake_text_layer(*_args, **_kwargs):
         with lock:
-            calls["ocr_running"] += 1
-            calls["ocr_peak"] = max(calls["ocr_peak"], calls["ocr_running"])
+            calls["read_running"] += 1
+            calls["read_peak"] = max(calls["read_peak"], calls["read_running"])
         time.sleep(0.1)
         with lock:
-            calls["ocr_running"] -= 1
+            calls["read_running"] -= 1
         return {"text": "synthetic", "method": "native", "page_count": 3}
 
     def fake_match(_client, reference, container_number=None):
         calls["matched"].append(reference)
         return {"status": "matched", "extracted_reference": reference}
 
-    monkeypatch.setattr(invoices, "extract_document_text_professionally", fake_ocr)
+    monkeypatch.setattr(invoices, "extract_document_text_layer", fake_text_layer)
     monkeypatch.setattr(invoices, "extract_financial_documents", _documents)
     monkeypatch.setattr(invoices.DataverseClientService, "get_instance", staticmethod(lambda: object()))
     monkeypatch.setattr(invoices, "fetch_single_invoice_reference_data", lambda _client: ({}, []))
@@ -52,14 +52,14 @@ def review_stubs(monkeypatch):
     return calls
 
 
-def test_ocr_runs_one_per_cpu_while_reviews_proceed_together(review_stubs):
+def test_text_reading_runs_one_per_cpu_while_reviews_proceed_together(review_stubs):
     async def scenario():
         return await asyncio.gather(*(invoices.extract_invoice_documents(_Upload()) for _ in range(5)))
 
     results = asyncio.run(scenario())
 
     assert all(result.success for result in results)
-    assert review_stubs["ocr_peak"] == invoices._REVIEW_CPU_POOL._max_workers
+    assert review_stubs["read_peak"] == invoices._REVIEW_CPU_POOL._max_workers
 
 
 def test_each_unique_reference_is_searched_once(review_stubs):

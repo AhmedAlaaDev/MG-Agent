@@ -1,7 +1,9 @@
 """Invoice / debit-note extraction and Dynamics cost-posting routes."""
 
 import asyncio
+import contextvars
 import copy
+import functools
 import io
 import json
 import logging
@@ -15,7 +17,7 @@ from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
-from typing import Any, Dict, List, Literal, NamedTuple, Optional
+from typing import Any, Callable, Dict, List, Literal, NamedTuple, Optional
 from uuid import UUID, uuid4
 
 from requests import HTTPError
@@ -56,7 +58,9 @@ from app.application.invoice_dataverse_mapper import (
 from app.infrastructure.dataverse.field_limits import cap_nested_payload
 from app.api.routers.tariffs import get_vendor_tariffs
 
-from app.infrastructure.spreadsheet.spreadsheet_extractor import extract_document_text_professionally
+from app.infrastructure.spreadsheet.spreadsheet_extractor import extract_document_text_layer, extract_document_text_professionally
+from app.infrastructure.pdf.pdf_extractor import PDF_WITHOUT_TEXT_PLACEHOLDER
+from app.infrastructure.observability.extraction_diagnostics import note_extraction_method, note_ocr_reason, submit_in_context, track_extraction
 from app.application.financial_documents import (
     document_from_invoice_result,
     extract_financial_documents,
@@ -1047,6 +1051,7 @@ def review_jobs_snapshot() -> Dict[str, Any]:
             "method": job["result"].extraction_method if job["result"] is not None else None,
             "warnings": len(job["result"].warnings or []) if job["result"] is not None else None,
             "error": job["result"].error if job["result"] is not None else None,
+            "diagnostics": job.get("diagnostics"),
         }
         for job in _FINANCIAL_REVIEW_JOBS.values()
     ]
@@ -1092,7 +1097,12 @@ async def _run_financial_review_job(job_id: str, file_bytes: bytes, filename: st
         status=outcome,
         durationMs=round((job["completed_at"] - job["created_at"]) * 1000),
         error=None if result.success else {"message": result.error or "Unknown error"},
-        metadata={"pages": job.get("pages"), "documents": len(result.documents or []), "method": result.extraction_method},
+        metadata={
+            "pages": job.get("pages"),
+            "documents": len(result.documents or []),
+            "method": result.extraction_method,
+            **{key: value for key, value in (job.get("diagnostics") or {}).items() if key != "method"},
+        },
     )
 
 
@@ -1162,6 +1172,21 @@ async def extract_invoice_documents(
     file: UploadFile = File(..., description="PDF that may contain several invoices or claims"),
 ):
     """Dry run only: split the upload into documents and propose operation matches."""
+    with track_extraction() as diagnostics:
+        response = await _review_documents(file)
+    diagnostics.method = response.extraction_method
+    _report_review_diagnostics(diagnostics.snapshot())
+    return response
+
+
+def _report_review_diagnostics(snapshot: Dict[str, Any]) -> None:
+    progress_logger.info("Invoice review diagnostics: %s", snapshot)
+    job = _REVIEW_JOB.get()
+    if job is not None:
+        job["diagnostics"] = snapshot
+
+
+async def _review_documents(file: UploadFile) -> FinancialDocumentsResponse:
     request_started = time.perf_counter()
     # Dynamics reference data does not depend on the upload, so it loads while OCR and AI run.
     references_task = asyncio.create_task(_load_review_references())
@@ -1173,38 +1198,63 @@ async def extract_invoice_documents(
         job = _REVIEW_JOB.get()
         _mark_review_stage(job, "waiting_for_cpu")
 
-        def read_text() -> Dict[str, Any]:
+        def read_text_layer() -> Dict[str, Any]:
             _mark_review_stage(job, "reading_text")
+            return extract_document_text_layer(file_bytes, filename)
+
+        def read_with_ocr() -> Dict[str, Any]:
+            _mark_review_stage(job, "ocr")
             return extract_document_text_professionally(file_bytes, filename, ocr_dpi=INVOICE_REVIEW_OCR_DPI)
 
-        # Gemini reads each scanned page from the page image alone, so it starts while OCR finds the boundaries.
+        # Gemini reads each scanned page from the page image alone, so it starts while the text layer is read.
         prefetched_pages = _prefetch_scanned_page_reads(file_bytes, filename)
-        ocr_started = time.perf_counter()
-        progress_logger.info("Invoice review OCR started")
-        extracted = await asyncio.get_running_loop().run_in_executor(_REVIEW_CPU_POOL, read_text)
-        _mark_review_stage(
-            job,
-            "ai",
-            pages=extracted.get("page_count") or (extracted.get("quality") or {}).get("page_count"),
-        )
-        progress_logger.info(
-            "Invoice review OCR finished: method=%s pages=%s seconds=%.1f",
-            extracted.get("method"),
-            extracted.get("page_count") or (extracted.get("quality") or {}).get("page_count"),
-            time.perf_counter() - ocr_started,
-        )
-        raw_text = extracted.get("text", "") or ""
+        extracted = await _in_review_cpu_pool(read_text_layer)
+        page_count = extracted.get("page_count") or (extracted.get("quality") or {}).get("page_count")
+        _mark_review_stage(job, "ai", pages=page_count)
+        progress_logger.info("Invoice review text layer read: method=%s pages=%s", extracted.get("method"), page_count)
+        raw_text = ""
         warnings: List[str] = []
-        documents = extract_financial_documents(raw_text)
-        progress_logger.info("Invoice review segmentation finished: documents=%d", len(documents))
+        documents: List[Dict[str, Any]] = []
         method = "deterministic"
+        split_by_gemini = False
+        if extracted.get("method") == "no_text_layer" and prefetched_pages:
+            documents, ocr_reason = await run_in_threadpool(_documents_from_page_reads, prefetched_pages, file_bytes, filename)
+            method = "ai"
+            split_by_gemini = bool(documents)
+            if split_by_gemini:
+                # Gemini found the boundaries. The VAT number, B/L and container still come from the printed text:
+                # measured on the SACO scan, Gemini alone read another VAT number and B/L.
+                note_ocr_reason("scanned_fields_need_printed_text")
+                extracted = await _in_review_cpu_pool(read_with_ocr)
+                raw_text = extracted.get("text", "") or ""
+                rotated = set(((extracted.get("quality") or {}).get("ocr_summary") or {}).get("rotated_pages") or [])
+                documents = await run_in_threadpool(_with_printed_scan_fields, documents, raw_text, file_bytes, rotated)
+                method = "ocr+ai" if raw_text.strip() else "ai"
+        else:
+            ocr_reason = _TEXT_LAYER_OCR_REASONS.get(extracted.get("method"))
+            if ocr_reason is None:
+                # OCR of a page that has a text layer reads the same print: when the text finds no boundary,
+                # neither did OCR in any measured sample, so Gemini reads the whole document below instead.
+                raw_text = extracted.get("text", "") or ""
+                documents = extract_financial_documents(raw_text)
+        if not documents and ocr_reason:
+            note_ocr_reason(ocr_reason)
+            ocr_started = time.perf_counter()
+            progress_logger.info("Invoice review OCR fallback started: reason=%s", ocr_reason)
+            extracted = await _in_review_cpu_pool(read_with_ocr)
+            _mark_review_stage(job, "ai", pages=page_count)
+            progress_logger.info("Invoice review OCR fallback finished: method=%s seconds=%.1f", extracted.get("method"), time.perf_counter() - ocr_started)
+            raw_text = extracted.get("text", "") or ""
+            documents = extract_financial_documents(raw_text)
+            method = "deterministic"
+        progress_logger.info("Invoice review segmentation finished: documents=%d method=%s", len(documents), method)
         if not documents:
             from app.infrastructure.ai.ai_extractor import extract_invoice_with_llm, normalize_invoice_result
 
             progress_logger.info("Invoice review AI boundary fallback started")
             ai_started = time.perf_counter()
             if not raw_text.strip():
-                raw_text = "[PDF text layer unavailable; inspect the attached PDF directly.]"
+                raw_text = PDF_WITHOUT_TEXT_PLACEHOLDER
             result = await run_in_threadpool(
                 extract_invoice_with_llm,
                 raw_text,
@@ -1222,7 +1272,7 @@ async def extract_invoice_documents(
             method = "ai"
             warnings.append("Document boundaries were not detected; the AI result is shown as one document.")
             progress_logger.info("Invoice review AI boundary fallback finished: seconds=%.1f", time.perf_counter() - ai_started)
-        elif filename.lower().endswith(".pdf"):
+        elif not split_by_gemini and filename.lower().endswith(".pdf"):
             progress_logger.info("Invoice review per-document AI enrichment started: documents=%d", len(documents))
             ai_started = time.perf_counter()
             method = await run_in_threadpool(
@@ -1243,6 +1293,8 @@ async def extract_invoice_documents(
             if printed_currency:
                 document["payable_currency"] = printed_currency
                 document["currency_source"] = "printed amount in words"
+        if split_by_gemini:
+            _flag_repeated_vendor_totals(documents)
 
         _mark_review_stage(job, "dynamics", documents=len(documents))
         client, references, reference_errors, reference_warning = await references_task
@@ -1276,6 +1328,180 @@ async def extract_invoice_documents(
             future.cancel()
 
 
+# Why a text layer alone cannot give the document boundaries; a method not listed needs no OCR.
+_TEXT_LAYER_OCR_REASONS = {
+    "native_partial": "pages_without_text_layer",
+    "no_text_layer": "no_text_layer",
+}
+
+
+def _invoice_text(file_bytes: bytes, filename: str, ocr_dpi: Optional[int] = None) -> Dict[str, Any]:
+    """The PDF's text layer, with OCR only for a PDF that has scanned pages.
+
+    Their printed text is evidence Gemini and the deterministic repairs measurably need: without it Gemini misread the
+    container number of the SACO scan. An OCR failure leaves the text layer; Gemini still reads the PDF.
+    """
+    extracted = extract_document_text_layer(file_bytes, filename)
+    reason = _TEXT_LAYER_OCR_REASONS.get(extracted.get("method"))
+    if reason is None:
+        return extracted
+    note_ocr_reason(reason)
+    return extract_document_text_professionally(file_bytes, filename, ocr_dpi=ocr_dpi)
+
+
+def _in_review_cpu_pool(read: Callable[[], Dict[str, Any]]) -> "asyncio.Future[Dict[str, Any]]":
+    return asyncio.get_running_loop().run_in_executor(_REVIEW_CPU_POOL, contextvars.copy_context().run, read)
+
+
+def _documents_from_page_reads(
+    page_reads: Dict[int, "Future[Dict[str, Any]]"],
+    file_bytes: bytes,
+    filename: str,
+) -> tuple[List[Dict[str, Any]], Optional[str]]:
+    """Gemini-first split of a scanned PDF: each run of pages printing one reference is one document.
+
+    Returns the documents, or none and the reason OCR must find the boundaries instead. The page reads stay
+    in page_reads, so the OCR path reuses them rather than calling Gemini again.
+    """
+    try:
+        reads = {page: future.result() for page, future in sorted(page_reads.items())}
+    except Exception as exc:  # any Gemini failure: OCR finds the boundaries; the reads that failed are retried there
+        logger.warning("Invoice review page read failed; using OCR boundaries: %s", type(exc).__name__)
+        return [], "gemini_page_read_failed"
+    page_groups = _pages_by_printed_reference(reads)
+    if page_groups is None:
+        return [], "document_boundaries_ambiguous"
+    documents = []
+    for pages in page_groups:
+        try:
+            document = _document_from_page_group(reads, pages, file_bytes, filename)
+        except Exception as exc:  # same as above: the OCR path reads this document again
+            logger.warning("Invoice review document read failed; using OCR boundaries: %s", type(exc).__name__)
+            return [], "gemini_document_read_failed"
+        if _gemini_document_incomplete(document):
+            return [], "required_fields_missing"
+        documents.append(document)
+    return documents, None
+
+
+def _with_printed_scan_fields(
+    documents: List[Dict[str, Any]],
+    ocr_text: str,
+    file_bytes: bytes,
+    rotated_pages: set[int],
+) -> List[Dict[str, Any]]:
+    """Gemini documents of a scan, with the stable fields the printed text gives, as the OCR path merges them.
+
+    Each document's own pages are read with the deterministic rules; their VAT number, B/L and container win over
+    Gemini's, and Gemini's amounts and charges win over theirs (_merge_financial_ai_result). Without OCR text, or when
+    the pages read as several documents, the Gemini document stays and the reviewer is told what to check.
+    """
+    page_texts = dict(_ocr_page_texts(ocr_text))
+    merged_documents = []
+    for ai_document in documents:
+        pages = ai_document["source_pages"]
+        if not page_texts:
+            ai_document["warnings"].append(
+                "OCR was unavailable: the VAT number, B/L and container were read by AI only; check them before posting."
+            )
+            document = ai_document
+        else:
+            printed = extract_financial_documents("\n\n".join(f"--- PAGE {page} ---\n{page_texts.get(page, '')}" for page in pages))
+            if len(printed) == 1:
+                document = printed[0]
+                _merge_financial_ai_result(document, ai_document)
+                document["source_pages"] = pages
+            else:
+                document = ai_document
+                if printed:
+                    document["warnings"].append("The printed text of these pages reads as several documents; check the split before posting.")
+        if _has_arabic_charge_label(document):
+            _relabel_single_financial_document(document, file_bytes, rotated_pages)
+        merged_documents.append(document)
+    return merged_documents
+
+
+def _flag_repeated_vendor_totals(documents: List[Dict[str, Any]]) -> None:
+    """Pages from one vendor with one total are often an invoice and its receipt (measured: a binder held both).
+
+    Both stay, as separate printed documents; the later one tells the reviewer to post only one of them.
+    """
+    first_pages: Dict[tuple, List[int]] = {}
+    for document in documents:
+        vat = re.sub(r"\D", "", str(document.get("vendor_vat_number") or ""))
+        total = to_decimal(document.get("payable_amount"))
+        if not vat or total is None:
+            continue
+        key = (vat, total, str(document.get("payable_currency") or "").upper())
+        if key not in first_pages:
+            first_pages[key] = document["source_pages"]
+            continue
+        pages = ", ".join(str(page) for page in first_pages[key])
+        document["warnings"].append(
+            f"Same vendor VAT number and total as the document on page {pages}: it may be a receipt or copy of the same "
+            "invoice. Post only one of them."
+        )
+        document["requires_review"] = True
+
+
+def _ocr_page_texts(ocr_text: str) -> List[tuple[int, str]]:
+    parts = re.split(r"--- PAGE (\d+) ---\n", ocr_text)
+    return [(int(parts[index]), parts[index + 1]) for index in range(1, len(parts) - 1, 2)]
+
+
+def _pages_by_printed_reference(reads: Dict[int, Dict[str, Any]]) -> Optional[List[List[int]]]:
+    """Consecutive pages printing the same reference form one document. A page without a reference, or a reference
+    that returns after another one, makes the split uncertain: None, so that OCR decides."""
+    groups: List[tuple[str, List[int]]] = []
+    seen: set[str] = set()
+    for page, read in reads.items():
+        # "INV-7" and "INV 7" are one reference read twice; only letters and digits are compared.
+        reference = re.sub(r"[^0-9A-Z]", "", str(read.get("vendor_invoice_number") or "").upper())
+        if not reference:
+            return None
+        if groups and reference == groups[-1][0]:
+            groups[-1][1].append(page)
+            continue
+        if reference in seen:
+            return None
+        seen.add(reference)
+        groups.append((reference, [page]))
+    return [pages for _reference, pages in groups]
+
+
+def _document_from_page_group(
+    reads: Dict[int, Dict[str, Any]],
+    pages: List[int],
+    file_bytes: bytes,
+    filename: str,
+) -> Dict[str, Any]:
+    from app.infrastructure.ai.ai_extractor import normalize_invoice_result
+
+    # A multi-page document is read again as a whole, as the OCR path does.
+    read = copy.deepcopy(reads[pages[0]]) if len(pages) == 1 else _read_scanned_pages(file_bytes, pages, filename)
+    page_bytes = _pdf_page_subset(file_bytes, pages)
+    result = normalize_invoice_result(read, _SCANNED_INVOICE_PROMPT, filename=filename, file_bytes=page_bytes)
+    document = document_from_invoice_result(result, len(pages))
+    document["source_pages"] = pages
+    return document
+
+
+def _gemini_document_incomplete(document: Dict[str, Any]) -> bool:
+    """A Gemini-only document needs OCR evidence when it lacks what the reviewer posts or its totals disagree."""
+    charges = document.get("charges") or []
+    amounts = [to_decimal(charge.get("original_amount")) for charge in charges]
+    payable = to_decimal(document.get("payable_amount"))
+    has_currency = bool(document.get("ai_currency")) or all(charge.get("original_currency") for charge in charges)
+    if not document.get("document_reference") or payable is None or not amounts or None in amounts or not has_currency:
+        return True
+    subtotal = to_decimal(document.get("subtotal"))
+    tax = to_decimal(document.get("tax_amount"))
+    if subtotal is not None and tax is not None and abs(subtotal + tax - payable) > Decimal("0.01"):
+        return True
+    line_total = sum(amounts, Decimal("0"))
+    return all(abs(line_total - total) > Decimal("0.01") for total in (subtotal, payable) if total is not None)
+
+
 def _prefetch_scanned_page_reads(file_bytes: bytes, filename: str) -> Dict[int, "Future[Dict[str, Any]]"]:
     """Start one Gemini read per page of a scanned PDF; pages of a multi-page document are read again together."""
     import fitz
@@ -1293,7 +1519,7 @@ def _prefetch_scanned_page_reads(file_bytes: bytes, filename: str) -> Dict[int, 
     finally:
         pdf.close()
     return {
-        page_number: _REVIEW_AI_POOL.submit(_read_scanned_pages, file_bytes, [page_number], filename)
+        page_number: submit_in_context(_REVIEW_AI_POOL, _read_scanned_pages, file_bytes, [page_number], filename)
         for page_number in range(1, page_count + 1)
     }
 
@@ -1380,8 +1606,9 @@ def _printed_amount_words_currency(raw_text: str, source_pages: List[int]) -> Op
         if int(sections[index]) not in source_pages:
             continue
         for line in sections[index + 1].splitlines():
+            # "LE" / "L.E" is the printed abbreviation of the Egyptian pound; capitals only, so "le" in a word cannot match.
             match = re.search(
-                r"\b(?:only|amount\s+in\s+words?)\b.{0,160}\b(euros?|dollars?|egyptian\s+pounds?)\b",
+                r"\b(?:only|amount\s+in\s+words?)\b.{0,160}\b(euros?|dollars?|egyptian\s+pounds?|(?-i:L\.?E))\b",
                 line,
                 flags=re.IGNORECASE,
             )
@@ -1435,7 +1662,8 @@ def _enrich_financial_documents(
     workers = len(documents_to_enrich) + len(documents_to_relabel)
     with ThreadPoolExecutor(max_workers=max(1, min(workers, INVOICE_REVIEW_AI_WORKERS))) as executor:
         futures = [
-            executor.submit(
+            submit_in_context(
+                executor,
                 _enrich_single_financial_document,
                 document,
                 file_bytes,
@@ -1445,7 +1673,7 @@ def _enrich_financial_documents(
             )
             for document in documents_to_enrich
         ] + [
-            executor.submit(_relabel_single_financial_document, document, file_bytes, rotated_pages or set())
+            submit_in_context(executor, _relabel_single_financial_document, document, file_bytes, rotated_pages or set())
             for document in documents_to_relabel
         ]
         if any(future.result() for future in as_completed(futures)):
@@ -1664,6 +1892,20 @@ def _merge_financial_ai_result(document: Dict[str, Any], ai_document: Dict[str, 
     document["warnings"] = warnings
 
 
+def _with_extraction_diagnostics(route: str):
+    """Logs method, OCR use and reason, Gemini requests and duration of each call; no document data."""
+    def decorate(handler):
+        @functools.wraps(handler)
+        async def tracked(*args, **kwargs):
+            with track_extraction() as diagnostics:
+                response = await handler(*args, **kwargs)
+            progress_logger.info("%s diagnostics: %s", route, diagnostics.snapshot())
+            return response
+        return tracked
+    return decorate
+
+
+@_with_extraction_diagnostics("Invoice extraction")
 async def _extract_invoice_once(
     file: Optional[UploadFile] = File(None, description="PDF or Image invoice file"),
     operation_id: Optional[str] = Form(None, description="Dynamics operation ID to post cost lines under"),
@@ -1710,21 +1952,19 @@ async def _extract_invoice_once(
 
         raw_text = ""
         if reviewed_data is None:
-            extracted = extract_document_text_professionally(file_bytes, filename)
+            extracted = _invoice_text(file_bytes, filename)
+            note_extraction_method(extracted.get("method"))
             raw_text = extracted.get("text", "")
             if not raw_text.strip():
                 if str(filename or "").lower().endswith(".pdf"):
-                    raw_text = "[PDF text layer unavailable; inspect the attached PDF directly.]"
+                    raw_text = PDF_WITHOUT_TEXT_PLACEHOLDER
                 else:
                     return InvoiceExtractResponse(success=False, error="No text extracted from file.")
         elif str(filename or "").lower().endswith(".pdf"):
             review_pages = _reviewed_pdf_pages(file_bytes, reviewed_data)
             reviewed_bytes = _pdf_page_subset(file_bytes, review_pages) if review_pages else file_bytes
-            extracted = extract_document_text_professionally(
-                reviewed_bytes,
-                filename,
-                ocr_dpi=INVOICE_REVIEW_OCR_DPI,
-            )
+            # The operation scope check below reads the printed text of these pages.
+            extracted = _invoice_text(reviewed_bytes, filename, ocr_dpi=INVOICE_REVIEW_OCR_DPI)
             raw_text = extracted.get("text", "") or ""
 
         if reviewed_data is not None:
@@ -2117,6 +2357,7 @@ async def _extract_invoice_once(
         logger.exception("Invoice extraction endpoint failed")
         return InvoiceExtractResponse(success=False, error=str(exc))
 @router.post("/extract/invoice/multi", response_model=MultiInvoiceExtractResponse, tags=["Invoice Extraction"])
+@_with_extraction_diagnostics("Multi-invoice extraction")
 async def extract_invoice_multi(
     file: Optional[UploadFile] = File(None, description="PDF, image, XLS, or XLSX invoice/debit note file"),
     operation_id: Optional[str] = Form(None, description="Fallback Dynamics operation ID if HBL lookup fails"),
@@ -2166,11 +2407,12 @@ async def extract_invoice_multi(
                 extracted_data = _extract_wecan_excel_invoice(file_bytes, filename)
                 raw_text = ""
             else:
-                extracted = extract_document_text_professionally(file_bytes, filename)
+                extracted = _invoice_text(file_bytes, filename)
+                note_extraction_method(extracted.get("method"))
                 raw_text = extracted.get("text", "")
                 if not raw_text.strip():
                     if str(filename or "").lower().endswith(".pdf"):
-                        raw_text = "[PDF text layer unavailable; inspect the attached PDF directly.]"
+                        raw_text = PDF_WITHOUT_TEXT_PLACEHOLDER
                     else:
                         return MultiInvoiceExtractResponse(success=False, error="No text extracted from file.")
         else:

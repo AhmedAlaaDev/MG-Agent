@@ -1,3 +1,4 @@
+import logging
 import re
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
@@ -5,6 +6,9 @@ from typing import List, Optional, Tuple
 import fitz
 import numpy as np
 from app.core.config import settings
+from app.infrastructure.observability.extraction_diagnostics import note_ocr_reason
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -15,6 +19,15 @@ class NativeExtractionResult:
     char_count: int
     field_hits: int
     warnings: List[str]
+    pages_without_text: List[int]
+
+
+# Stands in for the text of a PDF that has neither a text layer nor OCR text; the PDF itself goes to Gemini.
+PDF_WITHOUT_TEXT_PLACEHOLDER = "[PDF text layer unavailable; inspect the attached PDF directly.]"
+
+# A page with less printed text than this has no usable text layer: scanner stamps such as
+# "Scanned with CamScanner" are about 20 characters.
+_MIN_PAGE_TEXT_CHARS = 50
 
 
 FIELD_KEYWORDS = (
@@ -104,6 +117,7 @@ def extract_native_pdf_text(pdf_bytes: bytes) -> NativeExtractionResult:
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
 
     pages: List[str] = []
+    pages_without_text: List[int] = []
     page_count = len(doc)
 
     try:
@@ -124,6 +138,8 @@ def extract_native_pdf_text(pdf_bytes: bytes) -> NativeExtractionResult:
                 pages.append(f"--- PAGE {i} ---\n" + "\n\n".join(candidates))
             else:
                 warnings.append(f"Page {i}: no native text layer found.")
+            if len("".join(visual_text.split())) < _MIN_PAGE_TEXT_CHARS:
+                pages_without_text.append(i)
     finally:
         doc.close()
 
@@ -143,7 +159,33 @@ def extract_native_pdf_text(pdf_bytes: bytes) -> NativeExtractionResult:
         char_count=len(text),
         field_hits=field_hits,
         warnings=warnings,
+        pages_without_text=pages_without_text,
     )
+
+
+def extract_pdf_text_layer(pdf_bytes: bytes) -> dict:
+    """The PDF's own text, without OCR. Pages without a text layer are listed for the caller to read another way.
+
+    method is "native" when every page has text, "native_partial" when some do, "no_text_layer" when none do.
+    """
+    native = extract_native_pdf_text(pdf_bytes)
+    if not native.pages_without_text:
+        method = "native"
+    elif len(native.pages_without_text) < native.page_count:
+        method = "native_partial"
+    else:
+        method = "no_text_layer"
+    return {
+        "method": method,
+        "text": native.text,
+        "quality": {
+            "native_char_count": native.char_count,
+            "native_field_hits": native.field_hits,
+            "page_count": native.page_count,
+            "pages_without_text": native.pages_without_text,
+            "native_warnings": native.warnings,
+        },
+    }
 
 
 def extract_pdf_text_professionally(
@@ -167,25 +209,26 @@ def extract_pdf_text_professionally(
             },
         }
 
+    note_ocr_reason("forced" if force_ocr else "native_text_sparse")
     try:
         ocr = ocr_pdf(pdf_bytes, dpi=ocr_dpi)
     except Exception as exc:
-        # Serverless deployments may not have a system Tesseract binary. Keep
-        # the native text and let Gemini inspect the original PDF bytes instead
-        # of failing before the multimodal model gets the document.
-        if native.text.strip():
-            return {
-                "method": "native_no_ocr",
-                "text": native.text,
-                "quality": {
-                    "native_char_count": native.char_count,
-                    "native_field_hits": native.field_hits,
-                    "page_count": native.page_count,
-                    "native_warnings": native.warnings,
-                    "ocr_error": str(exc),
-                },
-            }
-        raise
+        # A missing Tesseract binary, a timeout or an OCR crash must not stop extraction: callers send the original
+        # PDF to Gemini, which reads it without OCR text. Only an explicit force_ocr keeps the failure.
+        if force_ocr and not native.text.strip():
+            raise
+        logger.warning("OCR unavailable; continuing with the PDF text layer only: %s", type(exc).__name__)
+        return {
+            "method": "native_no_ocr",
+            "text": native.text,
+            "quality": {
+                "native_char_count": native.char_count,
+                "native_field_hits": native.field_hits,
+                "page_count": native.page_count,
+                "native_warnings": native.warnings,
+                "ocr_error": f"{type(exc).__name__}: {exc}",
+            },
+        }
     ocr_text = ocr["raw_text"]
 
     if native.text.strip():

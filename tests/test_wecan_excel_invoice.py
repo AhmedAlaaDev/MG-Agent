@@ -495,7 +495,7 @@ def test_single_invoice_does_not_create_missing_operation() -> None:
 
     with (
         patch("app.infrastructure.dataverse.client_service.DataverseClientService.get_instance", return_value=fake_client),
-        patch("app.api.routers.invoices.extract_document_text_professionally", return_value={"text": "invoice"}),
+        patch("app.api.routers.invoices.extract_document_text_layer", return_value={"text": "invoice", "method": "native"}),
         patch("app.infrastructure.ai.ai_extractor.extract_invoice_with_llm", return_value=extracted),
         patch("app.infrastructure.ai.ai_extractor.normalize_invoice_result", return_value=extracted),
     ):

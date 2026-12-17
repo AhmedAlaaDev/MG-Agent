@@ -1048,3 +1048,14 @@ def extract_document_text_professionally(
         result["source_file_type"] = "spreadsheet"
         return result
     raise ValueError(f"Unsupported file type '{ext}'. Upload PDF, XLSX, XLS, or CSV.")
+
+
+def extract_document_text_layer(file_bytes: bytes, filename: str) -> Dict[str, Any]:
+    """Like extract_document_text_professionally, but a PDF gives only its own text layer and never runs OCR."""
+    from app.infrastructure.pdf.pdf_extractor import extract_pdf_text_layer
+
+    if _file_extension(filename) == ".pdf":
+        result = extract_pdf_text_layer(file_bytes)
+        result["source_file_type"] = "pdf"
+        return result
+    return extract_document_text_professionally(file_bytes, filename)
