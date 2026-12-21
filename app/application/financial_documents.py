@@ -15,8 +15,10 @@ from app.application.shipment_references import (
     labelled_bill_of_lading,
     labelled_container,
     other_labelled_references,
+    EVIDENCE_KEY,
     reject_container_bill_of_lading,
     same_reference_read,
+    shipment_evidence,
 )
 
 PAYABLE_LABELS: Tuple[str, ...] = (
@@ -455,7 +457,8 @@ def _saco_document(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if not recognized:
         return None
     identity = _saco_identity(raw, joined)
-    reject_container_bill_of_lading(identity, lines)
+    identity[EVIDENCE_KEY] = shipment_evidence(lines)
+    reject_container_bill_of_lading(identity)
     currency = _saco_currency(lines, joined)
     charges, charge_indices = _saco_charges(lines, currency)
     totals = _saco_totals(lines, charge_indices, charges)
@@ -538,7 +541,8 @@ def build_document(raw: Dict[str, Any]) -> Dict[str, Any]:
         "warnings": warnings,
         "requires_review": True,
     }
-    reject_container_bill_of_lading(document, lines)
+    document[EVIDENCE_KEY] = shipment_evidence(lines)
+    reject_container_bill_of_lading(document)
     return document
 
 

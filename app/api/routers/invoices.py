@@ -69,7 +69,7 @@ from app.application.financial_documents import (
     to_decimal,
     to_invoice_payload,
 )
-from app.application.shipment_references import reject_container_bill_of_lading
+from app.application.shipment_references import finalize_shipment_references, reject_container_bill_of_lading
 from app.application.operation_reference_match import find_operation_candidates, references_match
 from app.infrastructure.ai.ai_extractor import MULTI_BL_JSON_SCHEMA, SYSTEM_PROMPT, extract_with_azure_openai
 from app.application.document_parser import parse_document_intelligently
@@ -1288,7 +1288,7 @@ async def _review_documents(file: UploadFile) -> FinancialDocumentsResponse:
 
         for document in documents:
             merge_repeated_charges(document)
-            reject_container_bill_of_lading(document)
+            finalize_shipment_references(document)
             fill_missing_payable_currency(document)
             printed_currency = _printed_amount_words_currency(raw_text, document.get("source_pages") or [])
             if printed_currency:

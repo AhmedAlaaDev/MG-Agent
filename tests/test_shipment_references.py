@@ -274,3 +274,122 @@ def test_multiple_containers_without_a_genuine_bl_return_no_bl():
 def test_an_alphanumeric_labelled_bl_is_still_read():
     row = "OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول PSLSHAALE02244 : رقم البوليصة"
     _assert_references(_row_only(row), "PSLSHAALE02244")
+
+
+# --- Full post-enrichment sequence: extract, AI merge, final validation, operation key, payload ---------------
+
+def _page(invoice: str, *rows: str) -> list:
+    return [
+        "SACO SHIPPING EGYPT",
+        f"بيان مطالبه نولون وارد {invoice}",
+        "Alexandria 02-12-2026 297923900 : الرقم الضريبي",
+        _VOYAGE_ROW,
+        *rows,
+        _BOOKING_ROW,
+        *_CHARGE_AND_TOTALS,
+    ]
+
+
+def _run_sequence(lines: list, ai_bill_of_lading, ai_container=None, pages: list = None):
+    """Runs the reviewed sequence on controlled AI output (no API call) and returns the final document, the
+    operation-match key and the invoice payload."""
+    from app.api.routers.invoices import _operation_match_key, _merge_financial_ai_result
+    from app.application.financial_documents import extract_financial_documents, to_invoice_payload
+    from app.application.shipment_references import reject_container_bill_of_lading
+
+    raw = pages if pages is not None else "--- PAGE 1 ---\n" + "\n".join(lines)
+    documents = extract_financial_documents(raw)
+    document = documents[0]
+    ai = {
+        "bill_of_lading": ai_bill_of_lading,
+        "container_number": ai_container,
+        "warnings": [],
+        "source_pages": document["source_pages"],
+        "payable_amount": None,
+        "payable_currency": None,
+        "subtotal": None,
+        "tax_amount": None,
+        "charges": None,
+    }
+    _merge_financial_ai_result(document, ai)
+    reject_container_bill_of_lading(document)
+    return document, _operation_match_key(document), to_invoice_payload(document)
+
+
+def test_sequence_ai_booking_number_is_never_the_bl_in_the_final_payload():
+    lines = _saco_lines("OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول")
+    document, key, payload = _run_sequence(lines, "PSLSZXALE02145")
+    assert document["bill_of_lading"] is None
+    assert key[0] == ""
+    assert payload["master_bl_number"] is None
+
+
+def test_sequence_ai_voyage_number_is_never_the_bl_in_the_final_payload():
+    lines = _saco_lines("OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول")
+    document, key, payload = _run_sequence(lines, "IM26110496")
+    assert document["bill_of_lading"] is None
+    assert payload["master_bl_number"] is None
+
+
+def test_sequence_ai_second_container_is_never_the_bl_in_the_final_payload():
+    lines = _saco_lines("OOCU6908510 : رقم الحاوية CSNU8291582 : رقم الحاوية 30-11-2026 : تاريخ الوصول")
+    document, key, payload = _run_sequence(lines, "CSNU8291582")
+    assert document["bill_of_lading"] is None
+    assert document["container_number"] == CONTAINER
+    assert payload["master_bl_number"] is None
+
+
+def test_sequence_recovers_a_missing_bl_only_when_the_ai_reading_is_printed_in_the_document():
+    lines = _saco_lines("OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول", "Ref 3440691")
+    document, key, payload = _run_sequence(lines, "3440691")
+    assert document["bill_of_lading"] == "3440691"
+    assert payload["master_bl_number"] == "3440691"
+
+
+def test_sequence_an_unprinted_ai_bl_is_not_accepted():
+    lines = _saco_lines("OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول")
+    document, key, payload = _run_sequence(lines, "7777777")
+    assert document["bill_of_lading"] is None
+    assert payload["master_bl_number"] is None
+
+
+def test_sequence_a_correct_printed_bl_survives_conflicting_ai_output():
+    for printed in ("3440691", "34400691"):
+        lines = _saco_lines(f"OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول {printed} : رقم البوليصة")
+        document, key, payload = _run_sequence(lines, "PSLSHAALE02244")
+        assert document["bill_of_lading"] == printed
+        assert payload["master_bl_number"] == printed
+
+
+def test_sequence_multiple_invoices_in_one_pdf_do_not_contaminate_each_other():
+    page_one = _page("INV-2026-36897", "OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول 3440691 : رقم البوليصة")
+    page_two = _page("INV-2026-36898", "CSNU8291582 : رقم الحاوية 30-11-2026 : تاريخ الوصول 34400691 : رقم البوليصة")
+    raw = "--- PAGE 1 ---\n" + "\n".join(page_one) + "\n--- PAGE 2 ---\n" + "\n".join(page_two)
+    from app.api.routers.invoices import _merge_financial_ai_result, _operation_match_key
+    from app.application.financial_documents import extract_financial_documents, to_invoice_payload
+    from app.application.shipment_references import reject_container_bill_of_lading
+
+    documents = {doc["document_reference"]: doc for doc in extract_financial_documents(raw)}
+    assert documents["INV-2026-36897"]["bill_of_lading"] == "3440691"
+    assert documents["INV-2026-36898"]["bill_of_lading"] == "34400691"
+    # The AI reading of the first invoice offers the second invoice's B/L: it is not printed in the first.
+    first = documents["INV-2026-36897"]
+    _merge_financial_ai_result(first, {"bill_of_lading": "34400691", "container_number": None, "warnings": [],
+                                       "source_pages": [1], "charges": None})
+    reject_container_bill_of_lading(first)
+    assert to_invoice_payload(first)["master_bl_number"] == "3440691"
+    assert _operation_match_key(first)[0] == "3440691"
+    second = documents["INV-2026-36898"]
+    reject_container_bill_of_lading(second)
+    assert to_invoice_payload(second)["master_bl_number"] == "34400691"
+
+
+def test_the_internal_evidence_is_removed_before_the_response_is_built():
+    from app.application.shipment_references import EVIDENCE_KEY, finalize_shipment_references
+    from app.application.financial_documents import extract_financial_documents
+
+    document = extract_financial_documents("--- PAGE 1 ---\n" + "\n".join(_saco_lines("OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول 3440691 : رقم البوليصة")))[0]
+    assert EVIDENCE_KEY in document
+    finalize_shipment_references(document)
+    assert EVIDENCE_KEY not in document
+    assert document["bill_of_lading"] == "3440691"
