@@ -1,3 +1,5 @@
+import pytest
+
 """Shipment references: the B/L and the container are independent, and a container read is never a B/L.
 
 The line fixtures follow the printed INV-2026-36897 layout in the production screenshots: the vessel, port and
@@ -393,3 +395,185 @@ def test_the_internal_evidence_is_removed_before_the_response_is_built():
     finalize_shipment_references(document)
     assert EVIDENCE_KEY not in document
     assert document["bill_of_lading"] == "3440691"
+
+
+# --- The real review endpoint: deterministic path and the AI boundary fallback, with controlled dependencies -----
+
+class _Upload:
+    filename = "controlled.csv"  # not a PDF: no per-document AI enrichment, so the only AI call is the fallback
+
+    async def read(self) -> bytes:
+        return b"controlled"
+
+
+@pytest.fixture
+def review(monkeypatch):
+    """Stubs only the OCR, the AI call and Dynamics. Everything else is the real review orchestration."""
+    from app.api.routers import invoices
+    from app.infrastructure.ai import ai_extractor
+
+    state = {"text": "", "ai": None, "searched": [], "ai_calls": 0}
+
+    def fake_ocr(*_args, **_kwargs):
+        return {"text": state["text"], "method": "native", "page_count": 1}
+
+    def fake_ai(*_args, **_kwargs):
+        state["ai_calls"] += 1
+        return dict(state["ai"])
+
+    def fake_find(_client, reference, container_number=None):
+        state["searched"].append((reference, container_number))
+        return {"status": "not_found", "extracted_reference": reference, "selected_operation_id": None, "candidates": []}
+
+    monkeypatch.setattr(invoices, "extract_document_text_professionally", fake_ocr)
+    monkeypatch.setattr(ai_extractor, "extract_invoice_with_llm", fake_ai)
+    monkeypatch.setattr(ai_extractor, "normalize_invoice_result", lambda result, *_a, **_k: result)
+    monkeypatch.setattr(invoices.DataverseClientService, "get_instance", staticmethod(lambda: object()))
+    monkeypatch.setattr(invoices, "fetch_single_invoice_reference_data", lambda _client: ({}, []))
+    monkeypatch.setattr(invoices, "find_operation_candidates", fake_find)
+    monkeypatch.setattr(invoices, "build_single_invoice_lookup_plan", lambda *_args: {})
+    return state
+
+
+def _review_run(review, text: str, ai: dict = None):
+    import asyncio
+    from app.api.routers import invoices
+
+    review["text"] = text
+    review["ai"] = ai
+    response = asyncio.run(invoices.extract_invoice_documents(_Upload()))
+    dumped = response.model_dump() if hasattr(response, "model_dump") else response.dict()
+    return response, dumped
+
+
+def _ai(bill_of_lading: str = None, container: str = CONTAINER, reference: str = "INV-2026-36897") -> dict:
+    """A controlled AI result. It supplies the B/L as the AI would, regardless of what the document prints."""
+    return {
+        "vendor_invoice_number": reference,
+        "vendor_name": "SACO SHIPPING EGYPT",
+        "vendor_vat_number": "297923900",
+        "invoice_date": "02-12-2026",
+        "master_bl_number": bill_of_lading,
+        "container_number": container,
+        "total_amount": "70.00",
+        "subtotal_amount": "70.00",
+        "tax_amount": "0.00",
+        "currency": "USD",
+        "document_type": "Invoice",
+        "line_items": [],
+    }
+
+
+_BOUNDARY_LESS_TEXT = "Shipment details\n" + "OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول {row}"
+
+
+def test_deterministic_path_a_labelled_container_shaped_bl_is_kept(review):
+    for bill in ("ONEY12345678", "ABCD1234567", "MSCU1234567"):
+        lines = _saco_lines(f"OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول {bill} : رقم البوليصة")
+        _, dumped = _review_run(review, "--- PAGE 1 ---\n" + "\n".join(lines))
+        document = dumped["documents"][0]
+        assert document["bill_of_lading"] == bill, bill
+        assert document["container_number"] == CONTAINER
+        assert document["invoice_payload"]["master_bl_number"] == bill
+
+
+def test_deterministic_path_a_container_duplicated_as_bl_is_still_rejected(review):
+    lines = _saco_lines(f"OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول OOCU6908510 : رقم البوليصة")
+    _, dumped = _review_run(review, "--- PAGE 1 ---\n" + "\n".join(lines))
+    assert dumped["documents"][0]["bill_of_lading"] is None
+    assert dumped["documents"][0]["invoice_payload"]["master_bl_number"] is None
+
+
+def test_ai_boundary_fallback_booking_returned_as_bl_never_reaches_match_or_payload(review):
+    text = _BOUNDARY_LESS_TEXT.format(row="PSLSZXALE02145 : رقم الحجز")
+    _, dumped = _review_run(review, text, _ai("PSLSZXALE02145"))
+    document = dumped["documents"][0]
+    assert review["ai_calls"] == 1
+    assert document["bill_of_lading"] is None
+    assert document["invoice_payload"]["master_bl_number"] is None
+    assert all(reference != "PSLSZXALE02145" for reference, _ in review["searched"])
+
+
+def test_ai_boundary_fallback_voyage_returned_as_bl_never_reaches_match_or_payload(review):
+    text = _BOUNDARY_LESS_TEXT.format(row="IM26110496 : رقم الرحلة")
+    _, dumped = _review_run(review, text, _ai("IM26110496"))
+    assert dumped["documents"][0]["bill_of_lading"] is None
+    assert dumped["documents"][0]["invoice_payload"]["master_bl_number"] is None
+    assert all(reference != "IM26110496" for reference, _ in review["searched"])
+
+
+def test_ai_boundary_fallback_second_container_returned_as_bl_never_reaches_match_or_payload(review):
+    text = _BOUNDARY_LESS_TEXT.format(row="CSNU8291582 : رقم الحاوية")
+    _, dumped = _review_run(review, text, _ai("CSNU8291582"))
+    assert dumped["documents"][0]["bill_of_lading"] is None
+    assert dumped["documents"][0]["invoice_payload"]["master_bl_number"] is None
+
+
+def test_ai_boundary_fallback_without_trustworthy_text_is_an_unverified_reading_not_a_reference(review):
+    _, dumped = _review_run(review, "", _ai("PSLSZXALE02145"))
+    document = dumped["documents"][0]
+    assert review["ai_calls"] == 1
+    assert document["bill_of_lading"] is None
+    assert document["invoice_payload"]["master_bl_number"] is None
+    assert all(reference != "PSLSZXALE02145" for reference, _ in review["searched"])
+    assert any("could not be checked" in warning for warning in document["warnings"])
+
+
+def test_ai_boundary_fallback_correct_numeric_and_alphanumeric_bl_are_kept(review):
+    for bill in ("3440691", "PSLSHAALE02244"):
+        text = _BOUNDARY_LESS_TEXT.format(row=f"{bill} : رقم البوليصة")
+        _, dumped = _review_run(review, text, _ai(bill))
+        assert dumped["documents"][0]["bill_of_lading"] == bill
+        assert dumped["documents"][0]["invoice_payload"]["master_bl_number"] == bill
+
+
+def test_multiple_invoices_in_one_pdf_keep_independent_references_through_the_endpoint(review):
+    page_one = _page("INV-2026-36897", "OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول 3440691 : رقم البوليصة")
+    page_two = _page("INV-2026-36898", "CSNU8291582 : رقم الحاوية 30-11-2026 : تاريخ الوصول 34400691 : رقم البوليصة")
+    text = "--- PAGE 1 ---\n" + "\n".join(page_one) + "\n--- PAGE 2 ---\n" + "\n".join(page_two)
+    _, dumped = _review_run(review, text)
+    by_reference = {document["document_reference"]: document for document in dumped["documents"]}
+    assert by_reference["INV-2026-36897"]["invoice_payload"]["master_bl_number"] == "3440691"
+    assert by_reference["INV-2026-36898"]["invoice_payload"]["master_bl_number"] == "34400691"
+    assert ("3440691", "OOCU6908510") in review["searched"] and ("34400691", "CSNU8291582") in review["searched"]
+
+
+def test_internal_evidence_never_appears_in_the_review_response(review):
+    lines = _saco_lines("OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول 3440691 : رقم البوليصة")
+    response, dumped = _review_run(review, "--- PAGE 1 ---\n" + "\n".join(lines))
+    assert "_shipment_evidence" not in str(dumped)
+    text = _BOUNDARY_LESS_TEXT.format(row="IM26110496 : رقم الرحلة")
+    _, boundary = _review_run(review, text, _ai("IM26110496"))
+    assert "_shipment_evidence" not in str(boundary)
+
+
+@pytest.mark.parametrize("ai_bill, printed, expected", [
+    ("PSLSZXALE02145", "PSLSZXALE02145 : رقم الحجز", None),        # booking returned by AI
+    ("IM26110496", "IM26110496 : رقم الرحلة", None),                # voyage returned by AI
+    ("CSNU8291582", "CSNU8291582 : رقم الحاوية", None),             # second container returned by AI
+    ("3440691", "3440691 : رقم البوليصة", "3440691"),              # correct numeric B/L, printed and labelled
+    ("PSLSHAALE02244", "PSLSHAALE02244 : رقم البوليصة", "PSLSHAALE02244"),  # correct alphanumeric B/L
+])
+def test_cross_path_matrix_boundary_fallback_and_deterministic_enrichment_agree(review, ai_bill, printed, expected):
+    from app.api.routers.invoices import _merge_financial_ai_result, _operation_match_key
+    from app.application.financial_documents import extract_financial_documents, to_invoice_payload
+    from app.application.shipment_references import finalize_shipment_references
+
+    # Path A: AI boundary fallback (no deterministic document; the text has no invoice reference).
+    _, boundary = _review_run(review, _BOUNDARY_LESS_TEXT.format(row=printed), _ai(ai_bill))
+    boundary_doc = boundary["documents"][0]
+    assert boundary_doc["bill_of_lading"] == expected
+    assert boundary_doc["invoice_payload"]["master_bl_number"] == expected
+
+    # Path B: deterministic extraction, then the AI enrichment merge, then the same final validation.
+    lines = _saco_lines(f"OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول {printed}")
+    document = extract_financial_documents("--- PAGE 1 ---\n" + "\n".join(lines))[0]
+    ai = _ai(ai_bill)
+    ai.update({"payable_amount": None, "payable_currency": None, "subtotal": None, "tax_amount": None, "charges": None,
+               "source_pages": [1], "warnings": []})
+    _merge_financial_ai_result(document, ai)
+    finalize_shipment_references(document)
+    assert document["bill_of_lading"] == expected
+    assert to_invoice_payload(document)["master_bl_number"] == expected
+    assert _operation_match_key(document)[0] == (expected or "")
+    assert "_shipment_evidence" not in document

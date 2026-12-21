@@ -69,7 +69,7 @@ from app.application.financial_documents import (
     to_decimal,
     to_invoice_payload,
 )
-from app.application.shipment_references import finalize_shipment_references, reject_container_bill_of_lading
+from app.application.shipment_references import EVIDENCE_KEY, boundary_evidence, finalize_shipment_references, reject_container_bill_of_lading
 from app.application.operation_reference_match import find_operation_candidates, references_match
 from app.infrastructure.ai.ai_extractor import MULTI_BL_JSON_SCHEMA, SYSTEM_PROMPT, extract_with_azure_openai
 from app.application.document_parser import parse_document_intelligently
@@ -1253,6 +1253,7 @@ async def _review_documents(file: UploadFile) -> FinancialDocumentsResponse:
 
             progress_logger.info("Invoice review AI boundary fallback started")
             ai_started = time.perf_counter()
+            printed_text = raw_text
             if not raw_text.strip():
                 raw_text = PDF_WITHOUT_TEXT_PLACEHOLDER
             result = await run_in_threadpool(
@@ -1269,6 +1270,8 @@ async def _review_documents(file: UploadFile) -> FinancialDocumentsResponse:
                 file_bytes=file_bytes,
             )
             documents = [document_from_invoice_result(result, extracted.get("page_count"))]
+            # The AI reading is checked against the text actually printed, never against the placeholder above.
+            documents[0][EVIDENCE_KEY] = boundary_evidence(printed_text)
             method = "ai"
             warnings.append("Document boundaries were not detected; the AI result is shown as one document.")
             progress_logger.info("Invoice review AI boundary fallback finished: seconds=%.1f", time.perf_counter() - ai_started)

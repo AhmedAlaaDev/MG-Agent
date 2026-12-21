@@ -148,6 +148,10 @@ EVIDENCE_KEY = "_shipment_evidence"
 BILL_OF_LADING_MISMATCH_WARNING = (
     "The B/L read from the page was a container or another reference; enter the B/L from the document."
 )
+BILL_OF_LADING_UNVERIFIED_WARNING = (
+    "The B/L from the AI reading could not be checked against the document text, so it is not used; "
+    "enter the B/L from the document."
+)
 
 
 def container_shaped(token: str) -> bool:
@@ -160,22 +164,32 @@ def container_shaped(token: str) -> bool:
 def shipment_evidence(lines: Sequence[str]) -> Dict[str, Any]:
     """The printed evidence of one document: every container it shows, every value owned by another field, its
     labelled B/L and its own text. Kept per document, so one invoice's evidence never reaches another."""
+    bill_owned = {token for line in lines for _, token in _labelled_candidates(line, BILL_OF_LADING_LABELS)}
     containers: List[str] = []
     for line in lines:
         for _, token in _labelled_candidates(line, CONTAINER_LABELS):
-            if len(token) >= 10 and token not in containers:
+            if len(token) >= 10 and token not in containers and token not in bill_owned:
                 containers.append(token)
     other = other_labelled_references(lines)
     text = "\n".join(lines).upper()
     for token in re.findall(r"\b[A-Z0-9]{10,12}\b", text):
-        if container_shaped(token) and token not in other and token not in containers:
+        if container_shaped(token) and token not in other and token not in bill_owned and token not in containers:
             containers.append(token)
     return {
         "containers": containers,
         "other": sorted(other),
         "labelled_bl": labelled_bill_of_lading(lines, containers),
         "text": text,
+        "verified": True,
     }
+
+
+def boundary_evidence(printed_text: str) -> Dict[str, Any]:
+    """Evidence for a document built by the AI boundary fallback. With no printed text there is nothing to verify
+    against, so every AI reading stays unverified. Only text that was actually read counts as printed."""
+    if not printed_text or not printed_text.strip():
+        return {"containers": [], "other": [], "labelled_bl": None, "text": "", "verified": False}
+    return shipment_evidence(printed_text.splitlines())
 
 
 def _printed(candidate: str, text: str) -> bool:
@@ -221,7 +235,9 @@ def reject_container_bill_of_lading(document: Dict[str, Any], evidence_lines: Op
         return False
     document["bill_of_lading"] = replacement
     if replacement is None and bill:
-        document["warnings"] = list(document.get("warnings") or []) + [BILL_OF_LADING_MISMATCH_WARNING]
+        printed = evidence is not None and _printed(bill, evidence["text"])
+        message = BILL_OF_LADING_MISMATCH_WARNING if printed or evidence is None else BILL_OF_LADING_UNVERIFIED_WARNING
+        document["warnings"] = list(document.get("warnings") or []) + [message]
     return True
 
 
