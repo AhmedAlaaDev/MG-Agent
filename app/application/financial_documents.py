@@ -10,6 +10,14 @@ import re
 from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional, Tuple
 
+from app.application.shipment_references import (
+    is_container_reference,
+    labelled_bill_of_lading,
+    labelled_container,
+    reject_container_bill_of_lading,
+    same_reference_read,
+)
+
 PAYABLE_LABELS: Tuple[str, ...] = (
     "TOTAL AMOUNT DUE",
     "AMOUNT DUE",
@@ -330,33 +338,22 @@ def _saco_container(joined: str) -> Optional[str]:
     return None
 
 
-_OCR_DIGIT_LOOKALIKES = str.maketrans({"B": "8", "S": "5", "O": "0", "I": "1", "Z": "2"})
-
-
-def same_reference_read(left: str, right: Optional[str]) -> bool:
-    """True when two tokens differ only by letters OCR confuses with digits."""
-    if not right:
-        return False
-    return left.upper().translate(_OCR_DIGIT_LOOKALIKES) == right.upper().translate(_OCR_DIGIT_LOOKALIKES)
-
-
 def _saco_bill_of_lading(joined: str, container: Optional[str]) -> Optional[str]:
+    """Unlabelled fallback: an alphanumeric reference that is not a container read, complete or truncated."""
+    containers = [container] if container else []
     for token in re.findall(r"\b[A-Z]{4,}[A-Z0-9]*\d{6,}\b", joined.upper()):
-        if token != container and not _is_saco_container_token(token) and not same_reference_read(token, container):
+        if not _is_saco_container_token(token) and not is_container_reference(token, containers):
             return token
     return None
 
 
 def _is_saco_container_token(token: str) -> bool:
-    if len(token) not in {11, 12} or not re.fullmatch(r"[A-Z]{4}[A-Z0-9]+", token):
+    """A container read: four owner characters, then six to eight digits once OCR is undone. Covers the
+    complete number, a truncated one missing its check digit, and one with a character duplicated."""
+    if not re.fullmatch(r"[A-Z0-9]{10,12}", token) or not re.search(r"[A-Z]", token[:4]):
         return False
-    suffix = token[4:].translate(str.maketrans({"S": "5", "O": "0", "I": "1"}))
-    if re.fullmatch(r"\d{7}", suffix):
-        return True
-    return len(suffix) == 8 and any(
-        suffix[i] == suffix[i - 1] and re.fullmatch(r"\d{7}", suffix[:i] + suffix[i + 1:])
-        for i in range(1, len(suffix))
-    )
+    suffix = token[4:].translate(str.maketrans({"S": "5", "O": "0", "I": "1", "B": "8", "Z": "2"}))
+    return re.fullmatch(r"\d{6,8}", suffix) is not None
 
 
 def _saco_shipment_references(lines: List[str]) -> Tuple[Optional[str], Optional[str]]:
@@ -393,7 +390,16 @@ def _saco_identity(raw: Dict[str, Any], joined: str) -> Dict[str, Any]:
     registration_line = next((line for line in lines if tax and tax.group(1) in line), "")
     date = re.search(r"\b(\d{2}-\d{2}-\d{4})\b", registration_line)
     printed_container, printed_bill_of_lading = _saco_shipment_references(lines)
-    container = printed_container or _saco_container(joined)
+    # A labelled value is the strongest evidence; the positional reading of the arrival-date line is the fallback.
+    container = labelled_container(lines) or printed_container or _saco_container(joined)
+    containers = [container] if container else []
+    bill_of_lading = (
+        labelled_bill_of_lading(lines, containers)
+        or printed_bill_of_lading
+        or _saco_bill_of_lading(joined, container)
+    )
+    if bill_of_lading and is_container_reference(bill_of_lading, containers):
+        bill_of_lading = None
     return {
         "document_reference": reference.upper() if isinstance(reference, str) else reference.group(1).upper() if reference else None,
         "reference_label": "INVOICE NO",
@@ -403,7 +409,7 @@ def _saco_identity(raw: Dict[str, Any], joined: str) -> Dict[str, Any]:
         "vendor_vat_number": tax.group(1) if tax else None,
         "invoice_date": date.group(1) if date else None,
         "due_date": None,
-        "bill_of_lading": printed_bill_of_lading or _saco_bill_of_lading(joined, container),
+        "bill_of_lading": bill_of_lading,
         "container_number": container,
     }
 
@@ -432,6 +438,7 @@ def _saco_document(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if not recognized:
         return None
     identity = _saco_identity(raw, joined)
+    reject_container_bill_of_lading(identity, lines)
     currency = _saco_currency(lines, joined)
     charges, charge_indices = _saco_charges(lines, currency)
     totals = _saco_totals(lines, charge_indices, charges)
@@ -491,7 +498,7 @@ def build_document(raw: Dict[str, Any]) -> Dict[str, Any]:
     vendor = next((line for line in lines if not re.fullmatch(r"(ORIGINAL|COPY)", line, re.I)), None)
     if vendor:
         vendor = re.sub(r"\s+PAGE\s+NO\.?.*$", "", vendor, flags=re.I).strip()
-    return {
+    document = {
         "document_reference": raw.get("reference"),
         "reference_label": raw.get("reference_label"),
         "document_type": document_type,
@@ -514,6 +521,8 @@ def build_document(raw: Dict[str, Any]) -> Dict[str, Any]:
         "warnings": warnings,
         "requires_review": True,
     }
+    reject_container_bill_of_lading(document, lines)
+    return document
 
 
 def extract_financial_documents(raw_text: str) -> List[Dict[str, Any]]:

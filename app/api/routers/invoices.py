@@ -66,10 +66,10 @@ from app.application.financial_documents import (
     extract_financial_documents,
     fill_missing_payable_currency,
     merge_repeated_charges,
-    same_reference_read,
     to_decimal,
     to_invoice_payload,
 )
+from app.application.shipment_references import reject_container_bill_of_lading
 from app.application.operation_reference_match import find_operation_candidates, references_match
 from app.infrastructure.ai.ai_extractor import MULTI_BL_JSON_SCHEMA, SYSTEM_PROMPT, extract_with_azure_openai
 from app.application.document_parser import parse_document_intelligently
@@ -1288,6 +1288,7 @@ async def _review_documents(file: UploadFile) -> FinancialDocumentsResponse:
 
         for document in documents:
             merge_repeated_charges(document)
+            reject_container_bill_of_lading(document)
             fill_missing_payable_currency(document)
             printed_currency = _printed_amount_words_currency(raw_text, document.get("source_pages") or [])
             if printed_currency:
@@ -1860,19 +1861,9 @@ def _sea_freight_route_bindings(
 
 
 def _replace_container_read_as_bill_of_lading(document: Dict[str, Any], ai_document: Dict[str, Any]) -> None:
-    """OCR can read the container number a second time as the B/L; keep the AI's B/L, or leave it empty."""
-    container = document.get("container_number")
-    bill_of_lading = document.get("bill_of_lading")
-    if not (container and bill_of_lading and same_reference_read(bill_of_lading, container)):
-        return
-    ai_bill_of_lading = ai_document.get("bill_of_lading")
-    if ai_bill_of_lading and not same_reference_read(ai_bill_of_lading, container):
-        document["bill_of_lading"] = ai_bill_of_lading
-        return
-    document["bill_of_lading"] = None
-    document["warnings"] = list(document.get("warnings") or []) + [
-        "The B/L read from the page matches the container number; enter the B/L from the document."
-    ]
+    """A B/L that reads as the container (a lookalike, a truncation or a repeat) is replaced by an independently
+    supported reading or left empty. The AI's B/L is only used when it is not a container read itself."""
+    reject_container_bill_of_lading(document, fallback=ai_document.get("bill_of_lading"))
 
 
 def _merge_financial_ai_result(document: Dict[str, Any], ai_document: Dict[str, Any]) -> None:
