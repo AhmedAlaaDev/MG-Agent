@@ -360,7 +360,7 @@ def _is_saco_container_token(token: str) -> bool:
     return re.fullmatch(r"\d{6,8}", suffix) is not None
 
 
-def _saco_shipment_references(lines: List[str]) -> Tuple[Optional[str], Optional[str]]:
+def _saco_shipment_references(lines: List[str], owned_elsewhere: frozenset = frozenset()) -> Tuple[Optional[str], Optional[str]]:
     """Container and B/L from the printed line that carries the arrival date.
 
     The container is printed first and the B/L last. The booking number sits on the next line and looks
@@ -378,7 +378,17 @@ def _saco_shipment_references(lines: List[str]) -> Tuple[Optional[str], Optional
             continue
         # OCR reads the O of an owner code as a zero.
         container = _saco_container(tokens[0][:4].translate(str.maketrans("0158", "OISB")) + tokens[0][4:])
-        bill_of_lading = next((token for token in reversed(tokens[1:]) if not same_reference_read(token, container)), None)
+        # A positional token is a B/L only when no other field owns it: not a booking, voyage, invoice or
+        # another container, and not a read of this container.
+        bill_of_lading = next(
+            (
+                token for token in reversed(tokens[1:])
+                if token not in owned_elsewhere
+                and not _is_saco_container_token(token)
+                and not same_reference_read(token, container)
+            ),
+            None,
+        )
         if container and bill_of_lading:
             return container, bill_of_lading
     return None, None
@@ -393,16 +403,19 @@ def _saco_identity(raw: Dict[str, Any], joined: str) -> Dict[str, Any]:
     tax = re.search(r"\b(\d{9})\b", dated_lines) or re.search(r"\b(\d{9})\b", joined)
     registration_line = next((line for line in lines if tax and tax.group(1) in line), "")
     date = re.search(r"\b(\d{2}-\d{2}-\d{4})\b", registration_line)
-    printed_container, printed_bill_of_lading = _saco_shipment_references(lines)
+    # Every reference owned by another field (booking, voyage, invoice, a further container) is excluded from every
+    # B/L source below, so no positional or fallback reading can take it.
+    owned_elsewhere = frozenset(other_labelled_references(lines))
+    printed_container, printed_bill_of_lading = _saco_shipment_references(lines, owned_elsewhere)
     # A labelled value is the strongest evidence; the positional reading of the arrival-date line is the fallback.
     container = labelled_container(lines) or printed_container or _saco_container(joined)
     containers = [container] if container else []
     bill_of_lading = (
         labelled_bill_of_lading(lines, containers)
         or printed_bill_of_lading
-        or _saco_bill_of_lading(joined, container, frozenset(other_labelled_references(lines)))
+        or _saco_bill_of_lading(joined, container, owned_elsewhere)
     )
-    if bill_of_lading and is_container_reference(bill_of_lading, containers):
+    if bill_of_lading and (bill_of_lading in owned_elsewhere or is_container_reference(bill_of_lading, containers)):
         bill_of_lading = None
     return {
         "document_reference": reference.upper() if isinstance(reference, str) else reference.group(1).upper() if reference else None,

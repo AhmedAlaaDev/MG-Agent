@@ -221,3 +221,56 @@ def test_a_booking_number_long_enough_to_look_like_a_bl_is_still_never_the_bl():
     lines = _saco_lines("OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول")
     lines = [line.replace("PSLSZXALE02145 : رقم الحجز", "PSLSZXALE021450 : رقم الحجز") for line in lines]
     _assert_references(lines, None)
+
+
+# --- Field ownership across every B/L source (commit 261b257 reproductions and their neighbours) -------------
+
+def _row_only(row: str) -> list:
+    """The page with the arrival-date row given exactly as printed, and no other reference row."""
+    return [
+        "SACO SHIPPING EGYPT",
+        "بيان مطالبه نولون وارد INV-2026-36897",
+        "Alexandria 02-12-2026 297923900 : الرقم الضريبي",
+        row,
+        *_CHARGE_AND_TOTALS,
+    ]
+
+
+def test_exact_case_a_booking_number_on_the_arrival_row_is_not_the_bl():
+    row = "OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول PSLSZXALE02145 : رقم الحجز"
+    _assert_references(_row_only(row), None)
+
+
+def test_exact_case_a_voyage_number_on_the_arrival_row_is_not_the_bl():
+    row = "OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول IM26110496 : رقم الرحلة"
+    _assert_references(_row_only(row), None)
+
+
+def test_a_genuine_bl_and_a_booking_on_the_same_row_keep_their_own_fields():
+    row = "OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول 3440691 : رقم البوليصة PSLSZXALE02145 : رقم الحجز"
+    _assert_references(_row_only(row), "3440691")
+
+
+def test_a_genuine_bl_and_a_voyage_on_the_same_row_keep_their_own_fields():
+    row = "OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول 3440691 : رقم البوليصة IM26110496 : رقم الرحلة"
+    _assert_references(_row_only(row), "3440691")
+
+
+def test_a_missing_bl_with_container_booking_and_voyage_on_the_arrival_row_stays_empty():
+    row = "OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول PSLSZXALE02145 : رقم الحجز IM26110496 : رقم الرحلة"
+    _assert_references(_row_only(row), None)
+
+
+def test_reversed_arabic_order_with_booking_and_voyage_keeps_the_genuine_bl():
+    row = "رقم الحجز : PSLSZXALE02145 رقم الرحلة : IM26110496 رقم الحاوية : OOCU6908510 تاريخ الوصول : 30-11-2026 رقم البوليصة : 3440691"
+    _assert_references(_row_only(row), "3440691")
+
+
+def test_multiple_containers_without_a_genuine_bl_return_no_bl():
+    row = "OOCU6908510 : رقم الحاوية CSNU8291582 : رقم الحاوية 30-11-2026 : تاريخ الوصول"
+    _assert_references(_row_only(row), None)
+
+
+def test_an_alphanumeric_labelled_bl_is_still_read():
+    row = "OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول PSLSHAALE02244 : رقم البوليصة"
+    _assert_references(_row_only(row), "PSLSHAALE02244")

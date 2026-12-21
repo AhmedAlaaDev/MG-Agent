@@ -92,7 +92,7 @@ def _owning_label(token_span: Tuple[int, int], labels: List[Tuple[int, int]], up
 
 
 def _labelled_candidates(line: str, label: re.Pattern) -> List[Tuple[int, str]]:
-    """(distance from the label, token) for every value token of this line that the label owns."""
+    """(position in the line, token) for every value token that the label owns, in reading order."""
     upper = line.upper()
     own_spans = [match.span() for match in label.finditer(upper)]
     if not own_spans:
@@ -108,8 +108,8 @@ def _labelled_candidates(line: str, label: re.Pattern) -> List[Tuple[int, str]]:
         owner = _owning_label(token_span, all_labels, upper)
         if owner is None or owner not in own_spans:
             continue
-        found.append((_gap(token_span, owner), token))
-    return sorted(found)
+        found.append((token_match.start(), token))
+    return found
 
 
 def _gap(token_span: Tuple[int, int], label_span: Tuple[int, int]) -> int:
@@ -166,12 +166,12 @@ def reject_container_bill_of_lading(document: Dict[str, Any], evidence_lines: Op
 
 
 def other_labelled_references(lines: Sequence[str]) -> set:
-    """Values that a label of another reference owns (voyage, booking, invoice, tax, vessel, port, arrival).
-    They are never a B/L, whatever their shape."""
+    """Values that a label of another reference owns: container, voyage, booking, invoice, tax, vessel, port and
+    arrival labels. They are never a B/L, whatever their shape."""
     owned = set()
     for line in lines:
         upper = line.upper()
-        other = [match.span() for match in OTHER_REFERENCE_LABELS.finditer(upper)]
+        other = [match.span() for pattern in (CONTAINER_LABELS, OTHER_REFERENCE_LABELS) for match in pattern.finditer(upper)]
         if not other:
             continue
         labels = [match.span() for pattern in (CONTAINER_LABELS, BILL_OF_LADING_LABELS, OTHER_REFERENCE_LABELS)
