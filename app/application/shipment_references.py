@@ -14,7 +14,9 @@ _OCR_DIGIT_LOOKALIKES = str.maketrans({"O": "0", "I": "1", "S": "5", "B": "8", "
 _MIN_CONTAINER_READ_LENGTH = 9
 
 BILL_OF_LADING_LABELS = re.compile(
-    r"bill\s+of\s+lading|\bb\s*/\s*l\b|\bbl\s*no\.?|\bhbl\b|\bmbl\b|رقم\s*(?:ال)?بوليص[ةه]\s*الشحن|رقم\s*(?:ال)?بوليص[ةه]|(?:ال)?بوليص[ةه]",
+    r"bill\s+of\s+lading(?:\s*(?:no\.?|number))?|\bb\s*/\s*l\b(?:\s*(?:no\.?|number))?|\bbl\s*(?:no\.?|number)?"
+    r"|\bhbl\b(?:\s*(?:no\.?|number))?|\bmbl\b(?:\s*(?:no\.?|number))?"
+    r"|رقم\s*(?:ال)?بوليص[ةه]\s*الشحن|رقم\s*(?:ال)?بوليص[ةه]|(?:ال)?بوليص[ةه]",
     re.I,
 )
 CONTAINER_LABELS = re.compile(r"\bcontainer(?:\s*(?:no\.?|number))?\b|\bcntr\b|رقم\s*الحاوي[ةه]", re.I)
@@ -61,22 +63,32 @@ def same_reference_read(candidate: str, reference: Optional[str]) -> bool:
     return canonical(candidate) == canonical(reference) or is_container_reference(candidate, [reference])
 
 
-_SEPARATORS_ONLY = re.compile(r"[\s:;\-–—.,/|]*")
+# A colon binds a value to the label on its other side, in either direction: "VALUE : LABEL" (Arabic RTL
+# reading) and "LABEL : VALUE" (English LTR reading). Spaces alone only hint at it.
+_COLON_BOND = re.compile(r"\s*[:：]\s*")
+_SPACE_BOND = re.compile(r"[\s\-–—.,/|]*")
+
+
+def _bonded(token_span: Tuple[int, int], label_span: Tuple[int, int], upper: str, bond: re.Pattern) -> bool:
+    """True when nothing but the given separator sits between the value and the label, on either side."""
+    if label_span[1] <= token_span[0]:
+        return bond.fullmatch(upper[label_span[1]:token_span[0]]) is not None
+    if token_span[1] <= label_span[0]:
+        return bond.fullmatch(upper[token_span[1]:label_span[0]]) is not None
+    return False
 
 
 def _owning_label(token_span: Tuple[int, int], labels: List[Tuple[int, int]], upper: str) -> Optional[Tuple[int, int]]:
-    """The label a value belongs to. A label joined to the value by separators alone (": ") owns it; a value
-    joined to two labels is ambiguous and belongs to neither. Without a joined label, the nearest one owns it."""
-    joined = [
-        span for span in labels
-        if (span[1] <= token_span[0] and _SEPARATORS_ONLY.fullmatch(upper[span[1]:token_span[0]]))
-        or (span[0] >= token_span[1] and _SEPARATORS_ONLY.fullmatch(upper[token_span[1]:span[0]]))
-    ]
-    if len(joined) == 1:
-        return joined[0]
-    if joined:
+    """The label a value belongs to. A colon bond decides: a value colon-bonded to two labels is ambiguous and
+    belongs to neither. Without a colon bond, a single space-bonded label may own it. Distance alone never
+    decides, so a value between two labels that are not bonded to it stays unowned."""
+    colon = [span for span in labels if _bonded(token_span, span, upper, _COLON_BOND)]
+    if len(colon) == 1:
+        return colon[0]
+    if colon:
         return None
-    return min(labels, key=lambda span: _gap(token_span, span), default=None)
+    space = [span for span in labels if _bonded(token_span, span, upper, _SPACE_BOND)]
+    return space[0] if len(space) == 1 else None
 
 
 def _labelled_candidates(line: str, label: re.Pattern) -> List[Tuple[int, str]]:
@@ -151,3 +163,21 @@ def reject_container_bill_of_lading(document: Dict[str, Any], evidence_lines: Op
             "The B/L read from the page matches the container number; enter the B/L from the document."
         ]
     return True
+
+
+def other_labelled_references(lines: Sequence[str]) -> set:
+    """Values that a label of another reference owns (voyage, booking, invoice, tax, vessel, port, arrival).
+    They are never a B/L, whatever their shape."""
+    owned = set()
+    for line in lines:
+        upper = line.upper()
+        other = [match.span() for match in OTHER_REFERENCE_LABELS.finditer(upper)]
+        if not other:
+            continue
+        labels = [match.span() for pattern in (CONTAINER_LABELS, BILL_OF_LADING_LABELS, OTHER_REFERENCE_LABELS)
+                  for match in pattern.finditer(upper)]
+        for token_match in _VALUE_TOKEN.finditer(upper):
+            owner = _owning_label(token_match.span(), labels, upper)
+            if owner is not None and owner in other:
+                owned.add(token_match.group(0))
+    return owned

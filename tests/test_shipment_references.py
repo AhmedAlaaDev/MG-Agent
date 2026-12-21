@@ -134,3 +134,90 @@ def test_same_reference_read_covers_truncation_and_ocr_lookalikes():
     assert same_reference_read("00CU6908510", CONTAINER)
     assert not same_reference_read("PSLSZXALE02145", CONTAINER)
     assert not same_reference_read("34400691", CONTAINER)
+
+
+
+# --- Exact printed arrangement, as reported on commit 99fd4db (two rows, VALUE : LABEL repeated) -------------
+
+_CHARGE_AND_TOTALS = ["Ocean Freight 70.00 USD", "70.00 0.00", "70.00"]
+_VOYAGE_ROW = "IM26110496 : رقم الرحلة Koper : ميناء الشحن CMA CGM ANTIGONE : الباخرة"
+_BOOKING_ROW = "PSLSZXALE02145 : رقم الحجز"
+
+
+def _saco_lines(*rows: str) -> list:
+    """The page as printed: header lines, the reference rows, the booking line and the charges."""
+    return [
+        "SACO SHIPPING EGYPT",
+        "بيان مطالبه نولون وارد INV-2026-36897",
+        "Alexandria 02-12-2026 297923900 : الرقم الضريبي",
+        _VOYAGE_ROW,
+        *rows,
+        _BOOKING_ROW,
+        *_CHARGE_AND_TOTALS,
+    ]
+
+
+def _pipeline(lines: list) -> dict:
+    from app.application.financial_documents import extract_financial_documents
+
+    documents = extract_financial_documents("--- PAGE 1 ---\n" + "\n".join(lines))
+    assert len(documents) == 1
+    return documents[0]
+
+
+def _assert_references(lines: list, bill_of_lading, container=CONTAINER) -> None:
+    identity = _saco_identity({"lines": lines}, "\n".join(lines))
+    assert identity["bill_of_lading"] == bill_of_lading
+    assert identity["container_number"] == container
+    document = _pipeline(lines)
+    assert document["bill_of_lading"] == bill_of_lading
+    assert document["container_number"] == container
+
+
+def test_exact_screenshot_layout_with_3440691_reads_the_bl_and_the_container():
+    _assert_references(
+        _saco_lines("OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول 3440691 : رقم البوليصة"),
+        "3440691",
+    )
+
+
+def test_exact_screenshot_layout_with_34400691_reads_the_bl_and_the_container():
+    _assert_references(
+        _saco_lines("OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول 34400691 : رقم البوليصة"),
+        "34400691",
+    )
+
+
+def test_reversed_label_then_value_order_reads_the_bl():
+    _assert_references(
+        _saco_lines("رقم الحاوية : OOCU6908510 تاريخ الوصول : 30-11-2026 رقم البوليصة : 34400691"),
+        "34400691",
+    )
+
+
+def test_container_and_bl_on_the_same_row_without_a_date_between_them():
+    _assert_references(_saco_lines("OOCU6908510 : رقم الحاوية 3440691 : رقم البوليصة"), "3440691")
+
+
+def test_truncated_container_labelled_as_bl_is_never_the_bl():
+    lines = _saco_lines("OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول OOCU690851 : رقم البوليصة")
+    identity = _saco_identity({"lines": lines}, "\n".join(lines))
+    assert identity["bill_of_lading"] is None
+    assert identity["container_number"] == CONTAINER
+
+
+def test_numeric_bl_with_leading_zeros_is_preserved_exactly():
+    _assert_references(
+        _saco_lines("OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول 0034400691 : رقم البوليصة"),
+        "0034400691",
+    )
+
+
+def test_missing_bl_stays_empty_and_the_booking_number_is_not_used():
+    _assert_references(_saco_lines("OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول"), None)
+
+
+def test_a_booking_number_long_enough_to_look_like_a_bl_is_still_never_the_bl():
+    lines = _saco_lines("OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول")
+    lines = [line.replace("PSLSZXALE02145 : رقم الحجز", "PSLSZXALE021450 : رقم الحجز") for line in lines]
+    _assert_references(lines, None)

@@ -14,6 +14,7 @@ from app.application.shipment_references import (
     is_container_reference,
     labelled_bill_of_lading,
     labelled_container,
+    other_labelled_references,
     reject_container_bill_of_lading,
     same_reference_read,
 )
@@ -338,10 +339,13 @@ def _saco_container(joined: str) -> Optional[str]:
     return None
 
 
-def _saco_bill_of_lading(joined: str, container: Optional[str]) -> Optional[str]:
-    """Unlabelled fallback: an alphanumeric reference that is not a container read, complete or truncated."""
+def _saco_bill_of_lading(joined: str, container: Optional[str], owned_elsewhere: frozenset = frozenset()) -> Optional[str]:
+    """Unlabelled fallback: an alphanumeric reference that is not a container read, complete or truncated, and
+    not a value another label owns (voyage, booking, invoice)."""
     containers = [container] if container else []
     for token in re.findall(r"\b[A-Z]{4,}[A-Z0-9]*\d{6,}\b", joined.upper()):
+        if token in owned_elsewhere:
+            continue
         if not _is_saco_container_token(token) and not is_container_reference(token, containers):
             return token
     return None
@@ -396,7 +400,7 @@ def _saco_identity(raw: Dict[str, Any], joined: str) -> Dict[str, Any]:
     bill_of_lading = (
         labelled_bill_of_lading(lines, containers)
         or printed_bill_of_lading
-        or _saco_bill_of_lading(joined, container)
+        or _saco_bill_of_lading(joined, container, frozenset(other_labelled_references(lines)))
     )
     if bill_of_lading and is_container_reference(bill_of_lading, containers):
         bill_of_lading = None
