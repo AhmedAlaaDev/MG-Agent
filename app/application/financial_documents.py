@@ -15,6 +15,7 @@ from app.application.shipment_references import (
     labelled_bill_of_lading,
     add_reference_warning,
     bill_owned_values,
+    ensure_warning_lists,
     labelled_container,
     other_labelled_references,
     EVIDENCE_KEY,
@@ -485,7 +486,7 @@ def _saco_document(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             add_reference_warning(document, "shipment_references_to_confirm", warning)
         else:
             document["warnings"] = list(document.get("warnings") or []) + [warning]
-    return document
+    return ensure_warning_lists(document)
 
 
 def _saco_warnings(identity: Dict[str, Any], charges: List[Dict[str, Any]]) -> List[str]:
@@ -556,6 +557,7 @@ def build_document(raw: Dict[str, Any]) -> Dict[str, Any]:
         "charges": charges,
         "source_pages": raw["pages"],
         "warnings": warnings,
+        "reference_warnings": [],
         "requires_review": True,
     }
     document[EVIDENCE_KEY] = shipment_evidence(lines)
@@ -698,6 +700,7 @@ def document_from_invoice_result(result: Dict[str, Any], page_count: Optional[in
         "warnings": [
             "AI extraction: confirm the payable currency from the printed total.",
         ],
+        "reference_warnings": [],
         "requires_review": True,
         "ai_currency": result.get("currency"),
     }

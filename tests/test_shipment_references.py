@@ -660,3 +660,91 @@ def test_shipment_warnings_carry_stable_codes_and_never_ask_for_typing_into_the_
     for item in document["reference_warnings"]:
         assert "enter" not in item["message"].lower()
         assert item["message"] in document["warnings"]
+
+
+# --- The review contract: every document carries warnings and reference_warnings as arrays -----------------------
+
+_SACO_PAGE = "--- PAGE 1 ---\n"
+
+
+@pytest.mark.parametrize("bill_of_lading", ["3440691", "34400691", "ABCD1234567"])
+def test_a_fully_valid_saco_invoice_returns_empty_warning_arrays(review, bill_of_lading):
+    lines = _saco_lines(f"OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول {bill_of_lading} : رقم البوليصة")
+    _, dumped = _review_run(review, _SACO_PAGE + "\n".join(lines), _ai(bill_of_lading, container=CONTAINER))
+    document = dumped["documents"][0]
+    assert document["bill_of_lading"] == bill_of_lading
+    assert document["container_number"] == CONTAINER
+    assert document["warnings"] == []
+    assert document["reference_warnings"] == []
+
+
+def test_shipment_warnings_only_are_returned_as_structured_codes(review):
+    lines = _saco_lines("OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول")
+    _, dumped = _review_run(review, _SACO_PAGE + "\n".join(lines), _ai(None, container=CONTAINER))
+    document = dumped["documents"][0]
+    assert document["warnings"] == ["Confirm the shipment references before submission."]
+    assert [item["code"] for item in document["reference_warnings"]] == ["shipment_references_to_confirm"]
+
+
+def test_financial_warnings_only_keep_their_message_and_no_reference_warning(review):
+    lines = [
+        "SACO SHIPPING EGYPT",
+        "بيان مطالبه نولون وارد INV-2026-36897",
+        "Alexandria 02-12-2026 297923900 : الرقم الضريبي",
+        _VOYAGE_ROW,
+        "OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول 3440691 : رقم البوليصة",
+        _BOOKING_ROW,
+        "Ocean Freight 70.00 USD",
+        "Storage 10.00 EUR",
+        "70.00 0.00",
+        "70.00",
+    ]
+    _, dumped = _review_run(review, _SACO_PAGE + "\n".join(lines), _ai("3440691", container=CONTAINER))
+    document = dumped["documents"][0]
+    assert "Charge currencies differ; confirm the payable currency." in document["warnings"]
+    assert document["reference_warnings"] == []
+
+
+def test_both_warning_categories_are_returned_together(review):
+    lines = [
+        "SACO SHIPPING EGYPT",
+        "بيان مطالبه نولون وارد INV-2026-36897",
+        "Alexandria 02-12-2026 297923900 : الرقم الضريبي",
+        _VOYAGE_ROW,
+        "OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول",
+        _BOOKING_ROW,
+        "Ocean Freight 70.00 USD",
+        "Storage 10.00 EUR",
+        "70.00 0.00",
+        "70.00",
+    ]
+    _, dumped = _review_run(review, _SACO_PAGE + "\n".join(lines), _ai(None, container=CONTAINER))
+    document = dumped["documents"][0]
+    assert "Charge currencies differ; confirm the payable currency." in document["warnings"]
+    assert "Confirm the shipment references before submission." in document["warnings"]
+    assert [item["code"] for item in document["reference_warnings"]] == ["shipment_references_to_confirm"]
+
+
+def test_a_legacy_document_without_warning_keys_is_normalized_to_arrays():
+    from app.application.shipment_references import ensure_warning_lists
+
+    document = ensure_warning_lists({"bill_of_lading": "3440691"})
+    assert document["warnings"] == []
+    assert document["reference_warnings"] == []
+
+
+def test_null_warning_values_are_normalized_to_arrays():
+    from app.application.shipment_references import ensure_warning_lists
+
+    document = ensure_warning_lists({"warnings": None, "reference_warnings": None})
+    assert document["warnings"] == []
+    assert document["reference_warnings"] == []
+
+
+def test_existing_warnings_are_preserved_by_the_normalizer():
+    from app.application.shipment_references import ensure_warning_lists
+
+    references = [{"code": "shipment_references_to_confirm", "message": "Confirm the shipment references before submission."}]
+    document = ensure_warning_lists({"warnings": ["Vendor tax registration number was not recognized."], "reference_warnings": references})
+    assert document["warnings"] == ["Vendor tax registration number was not recognized."]
+    assert document["reference_warnings"] == references

@@ -193,6 +193,16 @@ def bill_owned_values(lines: Sequence[str]) -> set:
     return {token for line in lines for _, token in _labelled_candidates(line, BILL_OF_LADING_LABELS)}
 
 
+def ensure_warning_lists(document: Dict[str, Any]) -> Dict[str, Any]:
+    """Every reviewed document carries warnings and reference_warnings as arrays, even when none were found.
+
+    A missing or null value (a legacy or partial producer) becomes an empty array, so no later step needs to check.
+    """
+    document["warnings"] = list(document.get("warnings") or [])
+    document["reference_warnings"] = list(document.get("reference_warnings") or [])
+    return document
+
+
 def add_reference_warning(document: Dict[str, Any], code: str, message: str) -> None:
     """A shipment-reference warning: a stable code for the interface, and the same text for the record."""
     warnings = list(document.get("warnings") or [])
