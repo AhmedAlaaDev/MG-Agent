@@ -22,9 +22,22 @@ _COSCO_TOTAL_RE = re.compile(
 )
 _ACID_RE = re.compile(r"ACID\s*:?\s*(\d{10,25})", re.I)
 _IMPORTER_TAX_RE = re.compile(
-    r"IMPORTER\s+TAX(?:ATION)?\s+NUMBER\s*:?\s*(\d{6,15})",
+    r"(?:IMPORTER\s+TAX(?:ATION)?\s+(?:NUMBER|ID)|IMP\s+VAT\s*#?)\s*:?\s*(\d{6,15})",
     re.I,
 )
+# Container summary line: "FFAU8133358 /CU090772 / 362 PACKAGES /FCL/FCL /40HQ/25246.200KGS;63.7080CBM".
+# It carries the true totals and seal; the first goods line does not.
+_SUMMARY_RE = re.compile(
+    r"(?P<container>[A-Z]{4}\d{6,7})\s*/\s*(?P<seal>[A-Z0-9]{4,12})\s*/\s*"
+    r"(?P<packages>\d+)\s+(?P<unit>PACKAGES?|PALLETS?|CARTONS?|BOXES?)\s*/\s*(?:FCL|LCL)\b"
+    r"[^\n]*?/\s*(?P<gross>[\d.,]+)\s*KGS?\s*;?\s*(?P<volume>[\d.,]+)\s*CBM\b",
+    re.I,
+)
+_CONTAINER_TYPE_BY_CODE = {"40HQ": "40HC", "40HC": "40HC", "40GP": "40GP", "45HQ": "45HC"}
+_MONTHS = {
+    "JAN": "01", "FEB": "02", "MAR": "03", "APR": "04", "MAY": "05", "JUN": "06",
+    "JUL": "07", "AUG": "08", "SEP": "09", "OCT": "10", "NOV": "11", "DEC": "12",
+}
 _EXPORTER_RE = re.compile(r"EXPORTER\s+NUMBER\s*:?\s*(\d{6,15})", re.I)
 _VESSEL_VOYAGE_INLINE_RE = re.compile(
     r"\b([A-Z][A-Z0-9 ]{2,30}?)\s+([A-Z]{2,3}\d{2}[A-Z0-9]{2,6})\b",
@@ -114,7 +127,7 @@ def _extract_shipper(text: str) -> Tuple[Optional[str], Optional[str], Optional[
                 else:
                     address_lines.append(ln)
             name = re.sub(r"\s+", " ", " ".join(name_lines or shipper_lines[:1])).strip()
-            address = re.sub(r"\s+", " ", ", ".join(address_lines or shipper_lines[1:6])).strip()
+            address = re.sub(r"\s+", " ", ", ".join(address_lines or shipper_lines[1:6])).strip().rstrip("* ")
             return name[:100], name[:100], address[:250] if address else None
 
     lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
@@ -171,6 +184,124 @@ def _extract_mesco_agent(text: str) -> Dict[str, Optional[str]]:
     }
 
 
+def _extract_container_summary(text: str) -> Optional[Dict[str, Any]]:
+    m = _SUMMARY_RE.search(text or "")
+    if not m:
+        return None
+    type_m = re.search(r"/(\d{2}[A-Z]{2})\b", m.group(0), re.I)
+    code = type_m.group(1).upper() if type_m else ""
+    return {
+        "container": m.group("container").upper(),
+        "seal": m.group("seal").upper(),
+        "container_type": _CONTAINER_TYPE_BY_CODE.get(code, "40HC" if code.startswith("40") else None),
+        "packages": int(m.group("packages")),
+        "unit": m.group("unit").upper(),
+        "gross": _normalize_weight(m.group("gross")),
+        "volume": _normalize_weight(m.group("volume")),
+    }
+
+
+def _extract_consignee(text: str) -> Optional[Dict[str, Optional[str]]]:
+    block = _block_order_section(text)
+    m = re.search(
+        r"^2\.\s*Consignee[^\n]*\n(?P<body>.*?)(?=^(?:3\.|4\.|5\.|6\.|Forwarding\s+Agent|Point\s+and\s+Country|FMC/CHB)|\Z)",
+        block,
+        re.I | re.S | re.M,
+    )
+    if not m:
+        return None
+    lines = [ln.strip() for ln in m.group("body").splitlines() if ln.strip()]
+    name_lines: List[str] = []
+    rest: List[str] = []
+    for ln in lines:
+        if not rest and not re.match(r"\d", ln) and not re.search(r"\bTEL\b|\bFAX\b", ln, re.I):
+            name_lines.append(ln)
+        else:
+            rest.append(ln)
+    name = re.sub(r"\s+", " ", " ".join(name_lines)).replace("CO.MESCO", "CO. MESCO").strip()
+    if not name:
+        return None
+    contact = next((ln for ln in rest if re.search(r"\bTEL\b|\bFAX\b", ln, re.I)), None)
+    address = ", ".join(ln for ln in rest if ln != contact) or None
+    return {"name": name[:100], "address": address[:250] if address else None, "contact": contact}
+
+
+def _extract_notify(text: str) -> Optional[str]:
+    block = _block_order_section(text)
+    m = re.search(r"3\.\s*Notify\s+Party[^\n]*\n(?P<body>.*?)(?=^\s*4\.|\Z)", block, re.I | re.S | re.M)
+    if not m:
+        return None
+    body = m.group("body")
+    if re.search(r"SAME\s+AS\s+CONSIGNEE", body, re.I):
+        return "SAME AS CONSIGNEE"
+    lines = [
+        ln.strip()
+        for ln in body.splitlines()
+        if ln.strip() and not ln.strip().startswith("(") and not re.match(r"Also\s+Notify", ln.strip(), re.I)
+    ]
+    name = re.sub(r"\s+", " ", " ".join(lines[:2])).strip()
+    return name[:100] or None
+
+
+def _goods_scope(text: str) -> str:
+    m = re.search(
+        r"N/M(?P<goods>.*?)(?:\*\*\s*TO\s+BE\s+CONTINUED|Declared\s+Cargo|Freight\s+&\s+Charges|\Z)",
+        _visual_section(text),
+        re.I | re.S,
+    )
+    return m.group("goods") if m else ""
+
+
+def _extract_hs_codes(text: str) -> Optional[str]:
+    codes: List[str] = []
+    for code in re.findall(r"(?<![\d.])(\d{6,10})(?![\d.])", _goods_scope(text)):
+        if code not in codes:
+            codes.append(code)
+    return ", ".join(codes) if codes else None
+
+
+def _sea_waybill_date(day: str, month: str, year: str) -> Optional[str]:
+    code = _MONTHS.get(month.upper()[:3])
+    return f"{int(day):02d}.{code}.{year}" if code else None
+
+
+def _extract_dates(text: str) -> Dict[str, str]:
+    out: Dict[str, Optional[str]] = {}
+    m = re.search(r"Date\s+of\s+Issue\s+(\d{1,2})\s+([A-Z]{3})\s+(\d{4})", text, re.I)
+    if m:
+        out["mesco_dateofissue"] = _sea_waybill_date(*m.groups())
+    place = re.search(r"Place\s+of\s+Issue\s+([A-Z][A-Z ,]+?)(?=\s+Signed\b|\s*\n|\Z)", text, re.I)
+    if place:
+        out["mesco_placeofissue"] = re.sub(r"\s+", " ", place.group(1)).strip()[:80]
+    laden = re.search(r"Date\s+Laden\s+on\s+Board\s+(\d{1,2})\s+([A-Z]{3})\s+(\d{4})", text, re.I)
+    if laden:
+        out["mesco_shippedonboarddate"] = _sea_waybill_date(*laden.groups())
+    return {k: v for k, v in out.items() if v}
+
+
+def _originals_issued(text: str) -> Optional[str]:
+    m = re.search(r"issued\s+(\d+)\s+Sea\s+Way\s*bill", text, re.I)
+    return m.group(1) if m else None
+
+
+_CORE_SEA_WAYBILL_FIELDS = (
+    "mesco_masterblno",
+    "mesco_shipper",
+    "mesco_consignee",
+    "mesco_vessel",
+    "mesco_voytruckno",
+    "mesco_origin",
+    "mesco_destination",
+    "cr401_totalpackages",
+    "cr401_totalgrossweight",
+)
+
+
+def sea_waybill_gaps(record: Dict[str, Any]) -> List[str]:
+    """Core fields the direct sea waybill parse could not supply. Non-empty means the LLM path should decide."""
+    return [key for key in _CORE_SEA_WAYBILL_FIELDS if record.get(key) in (None, "")]
+
+
 def _is_plausible_vessel(name: Optional[str]) -> bool:
     if not name or len(name.strip()) < 3:
         return False
@@ -186,7 +317,8 @@ def _extract_route_vessel(text: str) -> Tuple[Optional[str], Optional[str], Opti
 
     block = _block_order_section(text)
     cosco_vessel = re.search(
-        r"Ocean\s+Vessel\s+Voy\.\s*No\.\s*\n\s*([A-Z][A-Z0-9 ]+?)\s+([A-Z0-9]{6,12})\b",
+        # A voyage always carries a digit; "HERMES" in "CMA CGM HERMES 0BENXW1MA" is part of the vessel.
+        r"Ocean\s+Vessel\s+Voy\.\s*No\.\s*\n\s*([A-Z][A-Z0-9 ]+?)\s+((?=[A-Z0-9]*\d)[A-Z0-9]{6,12})\b",
         block,
         re.I,
     )
@@ -491,7 +623,12 @@ def _normalize_weight(value: str) -> Optional[float]:
         return None
 
 
-def _build_cargo_description(text: str, packages: Optional[int], gross: Optional[float]) -> str:
+def _build_cargo_description(
+    text: str,
+    packages: Optional[int],
+    gross: Optional[float],
+    unit: Optional[str] = None,
+) -> str:
     parts: List[str] = []
     if re.search(r"AS\s+PER\s+ATTACHED\s+LIST|TO\s+BE\s+CONTINUED\s+ON\s+ATTACHED\s+LIST", text, re.I):
         parts.append("AS PER ATTACHED LIST")
@@ -501,7 +638,7 @@ def _build_cargo_description(text: str, packages: Optional[int], gross: Optional
     elif re.search(r"CONSOLIDAT(?:ION|ED)\s+CARGO", text, re.I):
         parts.append("CONSOLIDATED CARGO")
     if packages:
-        parts.append(f"{packages} PALLETS")
+        parts.append(f"{packages} {unit or 'PALLETS'}")
     if gross:
         parts.append(f"GW: {gross:,.3f} KGS".replace(",", ""))
     return "\n".join(parts) if parts else "CONSOLIDATION CARGO — AS PER ATTACHED LIST"
@@ -514,15 +651,33 @@ def parse_consolidation_sea_waybill(text: str) -> Optional[Dict[str, Any]]:
     mbl = _extract_master_bl(text)
     shipper_name, shipper_lookup, shipper_addr = _extract_shipper(text)
     pol, pod, vessel, voyage = _extract_route_vessel(text)
+    summary = _extract_container_summary(text)
     container = _extract_container(text)
     agent = _extract_mesco_agent(text)
+    if summary:
+        container = {
+            "container_number": summary["container"],
+            "seal_number": summary["seal"],
+            "container_type": summary["container_type"],
+        }
 
     total_m = _TOTAL_RE.search(text)
     packages = int(total_m.group(1)) if total_m else None
     gross = _normalize_weight(total_m.group(2)) if total_m else None
     volume: Optional[float] = None
+    unit: Optional[str] = None
     cosco_total = _COSCO_TOTAL_RE.search(text)
-    if cosco_total:
+    if summary:
+        # The container summary line carries the true totals; the first goods line does not
+        # (its weight can run into an HS code: "853650 36.000KGS" read as 85365036 kg).
+        packages = summary["packages"]
+        unit = summary["unit"]
+        gross = summary["gross"]
+        volume = summary["volume"]
+        goods = re.sub(r"\s+", " ", _goods_scope(text)).strip()
+        goods = re.sub(r"ACID\s*:?\s*\d+|FOREIGN\s+EXPORTER", " ", goods)
+        goods = re.sub(r"\s+", " ", goods).strip()
+    elif cosco_total:
         packages = int(cosco_total.group(1))
         goods = re.sub(r"\s+", " ", cosco_total.group(2)).strip()
         gross = _normalize_weight(cosco_total.group(3))
@@ -537,7 +692,6 @@ def parse_consolidation_sea_waybill(text: str) -> Optional[Dict[str, Any]]:
         "mesco_loadtype": 300000000,
         "mesco_direction": 300000000,
         "mesco_consolidation": True,
-        "mesco_telexrelease": True,
         "mesco_blstatus": 886150001,
         "mesco_pcfreightterm": "PREPAID",
     }
@@ -587,12 +741,39 @@ def parse_consolidation_sea_waybill(text: str) -> Optional[Dict[str, Any]]:
 
     record.update({k: v for k, v in agent.items() if v})
 
+    consignee = _extract_consignee(text)
+    if not consignee and agent.get("delivery_agent"):
+        consignee = {
+            "name": agent["delivery_agent"],
+            "address": agent.get("delivery_agent_address"),
+            "contact": None,
+        }
+    if consignee:
+        record["mesco_consignee"] = consignee["name"]
+        record["mesco_consigneenamecontactno"] = consignee["name"]
+        if consignee.get("address"):
+            record["mesco_consigneeaddress"] = consignee["address"]
+        if consignee.get("contact"):
+            record["mesco_consigneecontactnumber"] = consignee["contact"]
+    notify = _extract_notify(text)
+    if notify:
+        record["mesco_notify1"] = notify
+    hs_codes = _extract_hs_codes(text)
+    if hs_codes:
+        record["mesco_hscode"] = hs_codes
+    record.update(_extract_dates(text))
+    originals = _originals_issued(text)
+    if originals:
+        record["mesco_nooforgbls"] = originals
+    if re.search(r"TELEX\s+RELEASE|EXPRESS\s+RELEASE", text, re.I) or re.search(r"ARKAS", text, re.I):
+        record["mesco_telexrelease"] = True
+
     cargo_lines = extract_arkas_attached_list_cargo(text)
     if cargo_lines:
         record["cargo_lines"] = cargo_lines
-        record["mesco_cargodescription"] = _build_cargo_description(text, packages, gross)
+        record["mesco_cargodescription"] = _build_cargo_description(text, packages, gross, unit)
     else:
-        record["mesco_cargodescription"] = _build_cargo_description(text, packages, gross)
+        record["mesco_cargodescription"] = _build_cargo_description(text, packages, gross, unit)
 
     if mbl:
         record["mesco_bookingnumber"] = mbl

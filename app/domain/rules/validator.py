@@ -108,6 +108,9 @@ def normalize_numeric(value: Any) -> Optional[str]:
     if "," in text and "." not in text:
         parts = text.split(",")
         text = "".join(parts[:-1]) + "." + parts[-1] if len(parts[-1]) == 3 else text.replace(",", ".")
+    elif "," in text and "." in text and text.rfind(",") > text.rfind("."):
+        # European grouping: "7.616,000" is 7616.000 (last separator is the decimal mark).
+        text = text.replace(".", "").replace(",", ".")
     else:
         text = text.replace(",", "")
     m = re.search(r"\d+(?:\.\d+)?", text)
@@ -234,6 +237,24 @@ def extract_hs_code_regex(text: str) -> Optional[str]:
     return "|".join(out) if out else None
 
 
+_PLAIN_CONTAINER_PATTERN = r"\b([A-Z]{4}\d{7})\b"
+_NON_CONTAINER_LABEL_RE = re.compile(r"(?:BKG|BOOKING|B\s*/?\s*L|BL)\s*(?:NO|NUMBER|#)?\.?\s*[:#]?\s*$", re.I)
+_CLAUSE_VESSEL_WORDS_RE = re.compile(
+    r"\b(?:INCLUDING|WEEKENDS|HOLIDAYS|BERTHING|CONTAINERS?|RECEIVERS?|CHARGED|ACCORDING|NOTIFIED|SHALL|DISCHARGE)\b"
+)
+
+
+def _is_plain_container_candidate(compact: str, m: "re.Match[str]") -> bool:
+    """An 11-character owner+serial+check token is a container only if its check digit is valid and no BKG/B/L label precedes it."""
+    if not _iso6346_check_digit_valid(m.group(1)):
+        return False
+    return not _NON_CONTAINER_LABEL_RE.search(compact[max(0, m.start() - 16) : m.start()])
+
+
+def _is_plausible_vessel(vessel: Optional[str]) -> bool:
+    return bool(vessel) and not _CLAUSE_VESSEL_WORDS_RE.search(vessel)
+
+
 def extract_containers_regex(text: str) -> List[Dict[str, Optional[str]]]:
     containers: List[Dict[str, Optional[str]]] = []
     compact = text.upper()
@@ -243,10 +264,12 @@ def extract_containers_regex(text: str) -> List[Dict[str, Optional[str]]]:
         r"\b([A-Z]{4})(\d{6})\s*/\s*(\d)\b",
         r"\b([A-Z]{4})\s+(\d{6})[-/](\d)\b",
         r"\b([A-Z]{4})(\d{6})[-](\d)\b",
-        r"\b([A-Z]{4}\d{7})\b",
+        _PLAIN_CONTAINER_PATTERN,
     ]
     for pat in patterns:
         for m in re.finditer(pat, compact):
+            if pat == _PLAIN_CONTAINER_PATTERN and not _is_plain_container_candidate(compact, m):
+                continue
             if m.lastindex and m.lastindex >= 3:
                 container = format_container_number(f"{m.group(1)}{m.group(2)}{m.group(3)}")
             else:
@@ -309,6 +332,8 @@ def extract_vessel_voyage_port_regex(text: str) -> Tuple[Optional[str], Optional
         if m:
             vessel = clean_value(m.group(1))
             voyage = clean_value(m.group(2))
+            if not _is_plausible_vessel(vessel):
+                continue
             if voyage and not _is_likely_voyage(voyage):
                 voyage = None
             return vessel, voyage, port
@@ -317,6 +342,8 @@ def extract_vessel_voyage_port_regex(text: str) -> Tuple[Optional[str], Optional
     if m:
         vessel = clean_value(m.group(1))
         voyage = clean_value(m.group(2))
+        if not _is_plausible_vessel(vessel):
+            return None, None, None
         if voyage and not _is_likely_voyage(voyage):
             voyage = None
         return vessel, voyage, None

@@ -44,7 +44,7 @@ docker compose logs -f intelligent-bl-extractor
 
 Image: `Dockerfile` (Debian + Tesseract). Fallback: `Dockerfile.ubuntu`. Compose maps `${API_PORT:-8000}` on the host.
 
-Vercel (`vercel.json`) and Railway (`railway.json`) still start `main:app` / the Dockerfile.
+Production deploys use the Azure Pipeline and `docker-compose.production.yml`; local Docker development uses the Compose file in the repository root.
 
 ## Adding a PDF parser
 

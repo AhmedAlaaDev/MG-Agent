@@ -81,6 +81,17 @@ class InvoiceExtractResponse(BaseModel):
     dynamics_url: Optional[str] = None
 
 
+class FinancialDocumentsResponse(BaseModel):
+    """Dry-run split of one upload into independently reviewable documents."""
+    success: bool
+    filename: Optional[str] = None
+    page_count: Optional[int] = None
+    extraction_method: Optional[str] = None
+    documents: List[Dict[str, Any]] = []
+    warnings: List[str] = []
+    error: Optional[str] = None
+
+
 class MultiInvoiceGroupResult(BaseModel):
     house_bl_number: Optional[str] = None
     vendor_invoice_number: Optional[str] = None
@@ -112,6 +123,8 @@ class MultiInvoiceGroupResult(BaseModel):
     posted_count: int = 0
     errors: List[str] = []
     mapping_validation: Optional[Dict[str, Any]] = None
+    operation_candidates: List[Dict[str, Any]] = []
+    operation_match_method: Optional[str] = None
 
 
 class MultiInvoiceExtractResponse(BaseModel):

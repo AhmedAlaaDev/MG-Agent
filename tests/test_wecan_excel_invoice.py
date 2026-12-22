@@ -142,6 +142,9 @@ class _FakeDataverseClient:
         self.patches = []
 
     def get(self, url: str):
+        if url.startswith("mesco_vendors("):
+            # WE-CAN supplier ids come from the Shipping Line match, so they are not Vendor records.
+            return _FakeResponse(status_code=404)
         if url.startswith("xollsp_servicedefinitions"):
             names = {
                 "Admin Fees": "00000000-0000-0000-1000-000000000001",
@@ -492,7 +495,7 @@ def test_single_invoice_does_not_create_missing_operation() -> None:
 
     with (
         patch("app.infrastructure.dataverse.client_service.DataverseClientService.get_instance", return_value=fake_client),
-        patch("app.api.routers.invoices.extract_document_text_professionally", return_value={"text": "invoice"}),
+        patch("app.api.routers.invoices.extract_document_text_layer", return_value={"text": "invoice", "method": "native"}),
         patch("app.infrastructure.ai.ai_extractor.extract_invoice_with_llm", return_value=extracted),
         patch("app.infrastructure.ai.ai_extractor.normalize_invoice_result", return_value=extracted),
     ):

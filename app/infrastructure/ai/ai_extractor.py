@@ -7,6 +7,7 @@ logger = logging.getLogger(__name__)
 
 from app.core.config import settings
 from app.core.llm_context import effective_llm_model, effective_llm_provider, uses_gemini  # noqa: F401
+from app.infrastructure.observability.extraction_diagnostics import count_gemini_request
 from app.infrastructure.pdf.pdf_extractor import normalize_text
 
 def _bl_record_properties() -> Dict[str, Any]:
@@ -387,6 +388,9 @@ If the page is not a B/L, return document_layout unknown and a single record wit
 """
 
 
+GEMINI_TIMEOUT_MS = 5 * 60 * 1000
+
+
 class GeminiClient:
     _client = None
 
@@ -406,7 +410,12 @@ class GeminiClient:
         if not api_key:
             raise ValueError("Gemini is not configured. Set GEMINI_API_KEY in .env.")
 
-        cls._client = genai.Client(api_key=api_key)
+        # The SDK waits forever by default, so one stalled call would never
+        # release its caller (e.g. an invoice review slot).
+        cls._client = genai.Client(
+            api_key=api_key,
+            http_options=genai.types.HttpOptions(timeout=GEMINI_TIMEOUT_MS),
+        )
         return cls._client
 
 
@@ -543,6 +552,7 @@ def _call_gemini_json(
     *,
     file_bytes: Optional[bytes] = None,
     filename: Optional[str] = None,
+    thinking_budget: Optional[int] = None,
 ) -> Dict[str, Any]:
     from google.genai import types
 
@@ -583,11 +593,17 @@ def _call_gemini_json(
         except Exception:
             contents = user
 
+    # A bounded thinking budget keeps field-reading calls fast; None keeps the model default.
+    thinking_config = (
+        types.ThinkingConfig(thinking_budget=thinking_budget) if thinking_budget is not None else None
+    )
+
     def _generate(payload: Any):
         import time
         max_retries = 3
         for attempt in range(max_retries):
             try:
+                count_gemini_request()
                 return client.models.generate_content(
                     model=effective_llm_model(),
                     contents=payload,
@@ -595,6 +611,7 @@ def _call_gemini_json(
                         system_instruction=combined_system,
                         temperature=0,
                         response_mime_type="application/json",
+                        thinking_config=thinking_config,
                     ),
                 )
             except Exception as exc:
@@ -647,6 +664,7 @@ def _call_llm_json(
     *,
     file_bytes: Optional[bytes] = None,
     filename: Optional[str] = None,
+    thinking_budget: Optional[int] = None,
 ) -> Dict[str, Any]:
     provider = effective_llm_provider()
     if provider != "gemini":
@@ -654,7 +672,7 @@ def _call_llm_json(
     if not (settings.gemini_api_key or "").strip():
         raise ValueError("Gemini is not configured. Set GEMINI_API_KEY in .env.")
     return _call_gemini_json(
-        system, user, schema, file_bytes=file_bytes, filename=filename
+        system, user, schema, file_bytes=file_bytes, filename=filename, thinking_budget=thinking_budget
     )
 
 
@@ -1183,6 +1201,7 @@ Analyze the raw text and visual layout of the invoice/debit note to extract all 
    - category: exact Category column text
    - item_description: exact Item column text
    - service_description: Description of fee or charge (e.g. OCEAN FREIGHT LCL)
+     For Arabic charge descriptions, provide a concise English translation followed by the exact Arabic text in parentheses. Read the printed words directly; do not substitute a common shipping charge or paraphrase the Arabic source.
    - hsn_sac: HSN/SAC code (e.g. 996521)
    - quantity: Number of units (e.g. 6.174)
    - unit_price: Price per unit (e.g. 102.00)
@@ -1518,6 +1537,7 @@ def extract_invoice_with_llm(
     *,
     file_bytes: Optional[bytes] = None,
     filename: Optional[str] = None,
+    thinking_budget: Optional[int] = None,
 ) -> Dict[str, Any]:
     text = normalize_text(extracted_text)
     if not text:
@@ -1536,6 +1556,7 @@ def extract_invoice_with_llm(
             INVOICE_JSON_SCHEMA,
             file_bytes=file_bytes,
             filename=filename,
+            thinking_budget=thinking_budget,
         )
     else:
         res = _call_llm_json(
@@ -1544,6 +1565,7 @@ def extract_invoice_with_llm(
             INVOICE_JSON_SCHEMA,
             file_bytes=None,
             filename=filename,
+            thinking_budget=thinking_budget,
         )
 
     return _enrich_invoice_result(res, text, filename=filename, file_bytes=file_bytes)

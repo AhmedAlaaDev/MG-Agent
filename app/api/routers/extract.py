@@ -43,6 +43,8 @@ from app.application.invoice_dataverse_mapper import (
 from app.infrastructure.dataverse.field_limits import cap_nested_payload
 
 from app.infrastructure.spreadsheet.spreadsheet_extractor import extract_document_text_professionally
+from app.infrastructure.observability.extraction_diagnostics import ExtractionDiagnostics, track_extraction
+from app.infrastructure.pdf.pdf_extractor import PDF_WITHOUT_TEXT_PLACEHOLDER
 from app.infrastructure.ai.ai_extractor import MULTI_BL_JSON_SCHEMA, SYSTEM_PROMPT, extract_with_azure_openai
 from app.application.document_parser import parse_document_intelligently
 from app.application.pdf_batch_processor import process_pdf_bytes
@@ -76,12 +78,17 @@ from app.infrastructure.pdf.parsers.pdf_consolidated_lcl import (
 )
 from app.infrastructure.pdf.parsers.pdf_debit_note import is_freight_debit_note, parse_freight_debit_note
 from app.infrastructure.pdf.parsers.pdf_house_bl import is_standard_house_bl, parse_standard_house_bl
-from app.infrastructure.pdf.parsers.pdf_standard_master_bl import is_standard_master_bl, parse_standard_master_bl
+from app.infrastructure.pdf.parsers.pdf_standard_master_bl import (
+    is_standard_master_bl,
+    parse_standard_master_bl,
+    standard_master_bl_gaps,
+)
 from app.infrastructure.pdf.parsers.pdf_sea_waybill import (
     build_house_records_for_consolidation_sea_waybill,
     is_consolidation_sea_waybill,
     master_record_without_house_cargo,
     parse_consolidation_sea_waybill,
+    sea_waybill_gaps,
 )
 from app.infrastructure.audit.upload_audit import audit_store
 
@@ -188,6 +195,40 @@ def _should_use_gemini_workbook_llm(records: List[Dict[str, Any]], raw_text: str
     return False
 
 
+def _split_one_master_manifest(
+    records: List[Dict[str, Any]],
+) -> Optional[tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]]:
+    """Return (Master's own row, House rows) when the records are the Houses of one Master B/L.
+
+    The review screen's per-Master switches need every House on one Master card, whatever
+    layout the model reported. None when the records name different Master B/Ls, or when
+    grouping them would drop a row that has no House number.
+    """
+    master_numbers = {
+        _normalize_manifest_key(r["mesco_masterblno"]) for r in records if r.get("mesco_masterblno")
+    }
+    if len(master_numbers) != 1:
+        return None
+
+    houses: List[Dict[str, Any]] = []
+    other_rows: List[Dict[str, Any]] = []
+    for record in records:
+        house_number = _normalize_manifest_key(record.get("mesco_houseblno") or "")
+        is_house = house_number and house_number not in master_numbers
+        (houses if is_house else other_rows).append(record)
+
+    if len({_normalize_manifest_key(h["mesco_houseblno"]) for h in houses}) < 2:
+        return None
+    if len(other_rows) > 1 or not all(r.get("mesco_masterblno") for r in other_rows):
+        return None
+    if other_rows:
+        return other_rows[0], houses
+
+    # The Master card takes its number from the first House.
+    master_bl = next(h["mesco_masterblno"] for h in houses if h.get("mesco_masterblno"))
+    return None, [{**houses[0], "mesco_masterblno": master_bl}, *houses[1:]]
+
+
 def _response_from_intelligent_parse(
     parse_result,
     raw_text: str,
@@ -217,8 +258,12 @@ def _response_from_intelligent_parse(
         if r.get("mesco_masterblno") and not r.get("mesco_houseblno")
     ]
 
-    if layout in ("manifest", "master_with_houses") and len(house_recs) >= 2:
-        master_record = master_recs[0] if master_recs else None
+    grouped = _split_one_master_manifest(records)
+    if not grouped and layout in ("manifest", "master_with_houses") and len(house_recs) >= 2:
+        grouped = (master_recs[0] if master_recs else None, house_recs)
+
+    if grouped:
+        master_record, house_recs = grouped
         crm_output = records_to_master_json(house_recs, master_record=master_record)
         house_output = records_to_house_json(house_recs, master_record=master_record)
         extraction_quality["consolidated_house_count"] = len(house_recs)
@@ -701,6 +746,39 @@ def _direct_spreadsheet_record(rec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return _drop_empty_values(output)
 
 
+def _coerce_extract_file_args(
+    llm_provider: Any,
+    llm_model: Any,
+    post_to_dataverse: Any,
+    download: Any,
+    apply_custom_rules: Any,
+) -> tuple[
+    Optional[LlmProviderQuery],
+    Optional[GeminiModelQuery],
+    bool,
+    bool,
+    bool,
+]:
+    """Resolve values when extract_file is called as a plain Python function.
+
+    FastAPI ``Form(...)`` defaults are Form objects at call time unless the
+    HTTP dependency injector has already replaced them. Calling
+    ``llm_provider.value`` on a Form raises AttributeError and becomes a 500
+    on /extract/house and /extract/master.
+    """
+    if not isinstance(llm_provider, LlmProviderQuery):
+        llm_provider = LlmProviderQuery.gemini
+    if llm_model is not None and not isinstance(llm_model, GeminiModelQuery):
+        llm_model = None
+    if not isinstance(post_to_dataverse, bool):
+        post_to_dataverse = True
+    if not isinstance(download, bool):
+        download = False
+    if not isinstance(apply_custom_rules, bool):
+        apply_custom_rules = True
+    return llm_provider, llm_model, post_to_dataverse, download, apply_custom_rules
+
+
 @router.post(
     "/extract/file",
     response_model=ExtractResponse,
@@ -738,7 +816,23 @@ async def extract_file(
         True,
         description="Apply CRM business rules (freight→booking, load type, LCL TEUs, house totals)",
     ),
+    post_to_dataverse_query: Optional[bool] = Query(
+        None,
+        alias="post_to_dataverse",
+        description="false here also stops the upload (the review screen reads files this way)",
+    ),
 ):
+    # When /extract/house or /extract/master call this as a plain function,
+    # unresolved Form()/File() defaults remain FastAPI param objects — not
+    # the enum/bool values FastAPI would inject on a direct HTTP hit.
+    llm_provider, llm_model, post_to_dataverse, download, apply_custom_rules = (
+        _coerce_extract_file_args(
+            llm_provider, llm_model, post_to_dataverse, download, apply_custom_rules
+        )
+    )
+    # Only an explicit false: a direct Python call leaves the unresolved Query default here.
+    if post_to_dataverse_query is False:
+        post_to_dataverse = False
     provider_val = llm_provider.value if llm_provider else None
     model_val = llm_model.value if llm_model else None
     try:
@@ -791,15 +885,29 @@ async def _extract_file_inner(
     from app.domain.rules.custom_business_rules import use_custom_rules
 
     try:
-        with use_custom_rules(apply_custom_rules):
-            return await _extract_file_inner_impl(
+        with use_custom_rules(apply_custom_rules), track_extraction() as diagnostics:
+            response = await _extract_file_inner_impl(
                 file,
                 bl_type=bl_type,
                 post_to_dataverse=post_to_dataverse,
                 download=download,
             )
+            _attach_diagnostics(response, diagnostics)
+            return response
     except Exception as exc:
         return ExtractResponse(success=False, error=str(exc))
+
+
+def _attach_diagnostics(response: Any, diagnostics: ExtractionDiagnostics) -> None:
+    """Adds method, OCR use and Gemini requests to extraction_quality; no document data."""
+    if not isinstance(response, ExtractResponse):
+        return
+    quality = response.extraction_quality if isinstance(response.extraction_quality, dict) else {}
+    diagnostics.method = diagnostics.method or quality.get("source_extraction_method") or quality.get("parser_mode")
+    snapshot = diagnostics.snapshot()
+    logger.info("B/L extraction diagnostics: %s", snapshot)
+    if response.extraction_quality is not None:
+        response.extraction_quality["extraction_diagnostics"] = snapshot
 
 
 async def _extract_file_inner_impl(
@@ -818,7 +926,10 @@ async def _extract_file_inner_impl(
         records = extracted.get("records", [])
 
         if not raw_text.strip():
-            return ExtractResponse(success=False, error="No text extracted from file.")
+            if not str(file.filename or "").lower().endswith(".pdf"):
+                return ExtractResponse(success=False, error="No text extracted from file.")
+            # No text layer and no OCR text: Gemini reads the original PDF.
+            raw_text = PDF_WITHOUT_TEXT_PLACEHOLDER
 
         extracted["filename"] = file.filename
 
@@ -927,7 +1038,11 @@ async def _extract_file_inner_impl(
         
         if is_consolidation_sea_waybill(raw_text):
             sea_waybill = parse_consolidation_sea_waybill(raw_text)
-            if sea_waybill:
+            gaps = sea_waybill_gaps(sea_waybill or {})
+            if gaps:
+                # Incomplete direct parse: let the LLM path decide instead of returning it as-is.
+                extraction_quality["sea_waybill_gaps"] = gaps
+            if sea_waybill and not gaps:
                 validated = validate_and_correct(sea_waybill, raw_text)
                 extraction_quality["document_type_detected"] = "consolidation_sea_waybill_pdf"
                 extraction_quality["record_routing"] = {
@@ -1122,7 +1237,12 @@ async def _extract_file_inner_impl(
 
         if is_standard_master_bl(raw_text):
             master_record = parse_standard_master_bl(raw_text)
-            if master_record:
+            # Trust the direct parse only when its core fields are present; otherwise
+            # fall through to the LLM path, which uses the parse as gated evidence.
+            gaps = standard_master_bl_gaps(master_record or {})
+            if gaps:
+                extraction_quality["standard_master_bl_gaps"] = gaps
+            if master_record and not gaps:
                 resolved_bl = normalize_bl_type(
                     getattr(bl_type, "value", bl_type),
                 )
@@ -1261,6 +1381,18 @@ async def _extract_file_inner_impl(
             "mode": "one_master_per_bl_record",
             "document_layout": parse_result.document_layout,
         }
+
+        grouped = _split_one_master_manifest(parse_result.records)
+        if grouped:
+            master_record, house_records = grouped
+            extraction_quality["consolidated_house_count"] = len(house_records)
+            extraction_quality["record_routing"]["mode"] = "one_master_with_house_records"
+            crm_output = records_to_master_json(house_records, master_record=master_record)
+            house_output = records_to_house_json(house_records, master_record=master_record)
+            return _build_response(
+                crm_output, raw_text, extraction_quality,
+                post_to_dataverse, download, house_output, bl_type=bl_type,
+            )
 
         if len(parse_result.records) >= 2:
             extraction_quality["multi_bl_count"] = len(parse_result.records)
@@ -1486,6 +1618,46 @@ async def test_pdf_batch(
     )
 
 
+@router.post(
+    "/test/pdf/rebuild-crm",
+    summary="Rebuild CRM JSON from reviewed B/L records (no Dataverse)",
+    include_in_schema=False,
+)
+async def test_pdf_rebuild_crm(payload: Dict[str, Any] = Body(...)):
+    records = [rec for rec in (payload.get("records") or []) if isinstance(rec, dict) and rec]
+    if not records:
+        raise HTTPException(status_code=400, detail="No records supplied.")
+    return {"crm_masters": [records_to_master_json([rec]) for rec in records]}
+
+
+@router.post(
+    "/test/pdf/post-dynamics",
+    summary="Post reviewed CRM master JSON to Dynamics 365 (explicit action from the review page)",
+    include_in_schema=False,
+)
+async def test_pdf_post_dynamics(
+    payload: Dict[str, Any] = Body(...),
+    bl_type: BlTypeQuery = Query(BlTypeQuery.master),
+):
+    from app.domain.rules.custom_business_rules import prepare_crm_payload_for_upload, use_custom_rules
+
+    masters = [m for m in (payload.get("crm_masters") or []) if isinstance(m, dict) and m]
+    if not masters:
+        raise HTTPException(status_code=400, detail="No CRM JSON supplied.")
+
+    results: List[Dict[str, Any]] = []
+    with use_custom_rules(True):
+        for index, master in enumerate(masters):
+            try:
+                apply_bl_type_to_crm_payload(master, bl_type.value)
+                prepare_crm_payload_for_upload(master)
+                results.append({"index": index, "success": True, "result": upload_crm_json(master)})
+            except Exception as exc:
+                logger.exception("Dynamics post failed for CRM master %s", index)
+                results.append({"index": index, "success": False, "error": str(exc)})
+    return {"success": all(item["success"] for item in results), "results": results}
+
+
 @router.post("/extract/text", response_model=ExtractResponse, tags=["Extraction"])
 async def extract_text(request: ExtractRequest):
     provider_val = request.llm_provider.value if request.llm_provider else None
@@ -1554,8 +1726,8 @@ async def extract_pdf(
         description="AI backend: Gemini API",
     ),
     llm_model: Optional[GeminiModelQuery] = Query(
-        GeminiModelQuery.gemini_3_pro_preview,
-        description="Gemini model id",
+        None,
+        description="Gemini model id (defaults to server GEMINI_MODEL)",
     ),
     post_to_dataverse: bool = Query(
         True,
@@ -1604,8 +1776,8 @@ async def extract_excel(
         description="AI backend: Gemini API",
     ),
     llm_model: Optional[GeminiModelQuery] = Form(
-        GeminiModelQuery.gemini_3_pro_preview,
-        description="Gemini model id when llm_provider=gemini",
+        None,
+        description="Gemini model id when llm_provider=gemini (defaults to server GEMINI_MODEL)",
     ),
     post_to_dataverse: bool = Form(
         True,
@@ -1652,8 +1824,11 @@ async def extract_as_master(
         request,
         file,
         bl_type=BlTypeQuery.master,
+        llm_provider=LlmProviderQuery.gemini,
+        llm_model=None,
         post_to_dataverse=post_to_dataverse,
         download=download,
+        apply_custom_rules=True,
     )
 
 
@@ -1677,6 +1852,9 @@ async def extract_as_house(
         request,
         file,
         bl_type=BlTypeQuery.house,
+        llm_provider=LlmProviderQuery.gemini,
+        llm_model=None,
         post_to_dataverse=post_to_dataverse,
         download=download,
+        apply_custom_rules=True,
     )

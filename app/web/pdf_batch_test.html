@@ -1,0 +1,554 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Batch PDF Test</title>
+  <style>
+    :root { --ok: #0d7a3f; --bad: #b42318; --warn: #b54708; --bg: #f4f6f8; --line: #cfd6df; }
+    body { font-family: Segoe UI, Arial, sans-serif; margin: 0; background: var(--bg); color: #1a1a1a; }
+    .wrap { max-width: 1100px; margin: 0 auto; padding: 24px 16px; }
+    h1 { margin: 0 0 8px; font-size: 1.5rem; }
+    h4 { margin: 18px 0 8px; font-size: 1rem; }
+    p.sub { margin: 0 0 20px; color: #444; }
+    .card { background: #fff; border-radius: 10px; padding: 20px; box-shadow: 0 1px 4px rgba(0,0,0,.08); margin-bottom: 20px; }
+    label { display: block; font-weight: 600; margin-bottom: 8px; }
+    input[type=file] { width: 100%; padding: 10px; border: 1px dashed #888; border-radius: 8px; background: #fafafa; }
+    .opts { margin: 16px 0; display: flex; flex-wrap: wrap; gap: 16px; }
+    .opts label { font-weight: normal; display: flex; align-items: center; gap: 8px; margin: 0; }
+    button { background: #1565c0; color: #fff; border: none; padding: 12px 20px; font-size: 1rem;
+      border-radius: 8px; cursor: pointer; }
+    button:disabled { opacity: .6; cursor: wait; }
+    button.secondary { background: #555; margin-left: 8px; }
+    button.small { padding: 6px 12px; font-size: .85rem; margin: 0 8px 8px 0; }
+    button.danger { background: #b42318; }
+    #status { margin-top: 12px; font-size: .95rem; }
+    .summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 12px; margin-bottom: 16px; }
+    .stat { background: #eef2f7; padding: 12px; border-radius: 8px; text-align: center; }
+    .stat b { display: block; font-size: 1.4rem; }
+    .file-row { border: 1px solid #e0e0e0; border-radius: 8px; padding: 14px; margin-bottom: 14px; }
+    .file-row.pass { border-left: 4px solid var(--ok); }
+    .file-row.fail { border-left: 4px solid var(--bad); }
+    .file-row.warn { border-left: 4px solid var(--warn); }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: .8rem; font-weight: 600; }
+    .badge.pass { background: #d4edda; color: var(--ok); }
+    .badge.fail { background: #f8d7da; color: var(--bad); }
+    .badge.edited { background: #fef0c7; color: var(--warn); }
+    .issues { margin: 8px 0 0; padding-left: 18px; font-size: .9rem; color: #333; }
+    .issues li.critical { color: var(--bad); }
+    .issues li.warning { color: var(--warn); }
+    .error { color: var(--bad); }
+    .record { border: 1px solid #e6e9ee; border-radius: 8px; padding: 12px; margin-top: 12px; }
+    .fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 8px 14px; }
+    .fld { display: flex; flex-direction: column; font-size: .8rem; color: #444; }
+    .fld.wide { grid-column: 1 / -1; }
+    .fld span { font-weight: 600; margin-bottom: 3px; }
+    input[type=text], textarea { width: 100%; box-sizing: border-box; padding: 6px 8px; border: 1px solid var(--line);
+      border-radius: 6px; font: inherit; font-size: .9rem; background: #fff; }
+    textarea { min-height: 70px; font-family: Consolas, 'Courier New', monospace; font-size: .8rem; }
+    textarea.crm { min-height: 260px; }
+    textarea.bad { border-color: var(--bad); background: #fff5f5; }
+    .fld input[type=checkbox] { width: 18px; height: 18px; align-self: flex-start; }
+    table.containers { width: 100%; border-collapse: collapse; font-size: .85rem; }
+    table.containers th { text-align: left; font-size: .75rem; color: #555; padding: 4px; }
+    table.containers td { padding: 3px 4px; }
+    table.containers input { font-size: .85rem; padding: 5px 6px; }
+    .actions { margin: 12px 0 4px; display: flex; flex-wrap: wrap; }
+    pre.result { font-size: .8rem; background: #f7f7f7; padding: 8px; border-radius: 6px; white-space: pre-wrap; max-height: 240px; overflow: auto; }
+    pre.result:empty { display: none; }
+    button.danger:not(:disabled) { background: #b42318; }
+    details { margin-top: 10px; }
+    summary { cursor: pointer; font-weight: 600; }
+    a { color: #1565c0; }
+    @media (max-width: 600px) { .wrap { padding: 16px; } .fields { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Batch PDF test</h1>
+    <p class="sub">Upload one or more PDFs. Each file is extracted and validated (no Dataverse upload). Every extracted field below is editable: correct it, then rebuild the CRM JSON or download the corrected data.</p>
+
+    <div class="card">
+      <form id="uploadForm" enctype="multipart/form-data">
+        <label for="pdfFiles">PDF files</label>
+        <input type="file" id="pdfFiles" name="files" accept=".pdf,application/pdf" multiple required>
+
+        <div class="opts">
+          <label><input type="checkbox" id="includeCrm" checked> Include CRM JSON in response</label>
+          <label><input type="checkbox" id="includeRaw"> Include OCR text preview</label>
+        </div>
+
+        <button type="submit" id="submitBtn">Upload &amp; process</button>
+        <button type="button" class="secondary" id="clearBtn">Clear results</button>
+        <div id="status"></div>
+      </form>
+    </div>
+
+    <div id="results" class="card" style="display:none">
+      <h2 style="margin-top:0">Results</h2>
+      <div class="summary" id="summary"></div>
+      <div id="fileList"></div>
+    </div>
+
+    <p><a href="/">Home</a> &middot; <a href="/docs">API docs</a></p>
+  </div>
+
+  <script>
+    // The app may be served under a path prefix (e.g. /bl-extractor/test/pdf); build API URLs from this page's location.
+    const API_BASE = window.location.pathname.replace(/\/test\/pdf\/?$/, '');
+
+    const form = document.getElementById('uploadForm');
+    const statusEl = document.getElementById('status');
+    const resultsEl = document.getElementById('results');
+    const summaryEl = document.getElementById('summary');
+    const fileListEl = document.getElementById('fileList');
+    const submitBtn = document.getElementById('submitBtn');
+
+    // One state object per uploaded file: the server result plus the reviewer's working copy.
+    let files = [];
+
+    const CONTAINER_COLUMNS = [
+      { key: 'container_number', label: 'Container no.' },
+      { key: 'seal_number', label: 'Seal no.' },
+      { key: 'container_type', label: 'Type' },
+      { key: 'packages', label: 'Packages' },
+      { key: 'gross_weight_kg', label: 'Gross kg' },
+      { key: 'measurement_cbm', label: 'CBM' },
+    ];
+
+    document.getElementById('clearBtn').onclick = () => {
+      files = [];
+      resultsEl.style.display = 'none';
+      summaryEl.innerHTML = '';
+      fileListEl.innerHTML = '';
+      statusEl.textContent = '';
+    };
+
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      const input = document.getElementById('pdfFiles');
+      if (!input.files.length) {
+        statusEl.textContent = 'Select at least one PDF.';
+        return;
+      }
+
+      const fd = new FormData();
+      for (const f of input.files) {
+        fd.append('files', f);
+      }
+
+      const params = new URLSearchParams();
+      params.set('include_crm_json', document.getElementById('includeCrm').checked);
+      params.set('include_raw_text', document.getElementById('includeRaw').checked);
+
+      submitBtn.disabled = true;
+      statusEl.textContent = 'Processing ' + input.files.length + ' file(s)... this may take several minutes.';
+
+      try {
+        const res = await fetch(API_BASE + '/test/pdf/batch?' + params.toString(), { method: 'POST', body: fd });
+        const data = await res.json();
+        if (!res.ok) {
+          statusEl.textContent = 'Error: ' + (data.detail || res.statusText);
+          return;
+        }
+        statusEl.textContent = 'Done in ' + (data.total_processing_ms / 1000).toFixed(1) + 's.';
+        files = (data.results || []).map(makeState);
+        renderSummary(data);
+        renderAll();
+      } catch (err) {
+        statusEl.textContent = 'Request failed: ' + err.message;
+      } finally {
+        submitBtn.disabled = false;
+      }
+    };
+
+    function clone(value) {
+      return value == null ? value : JSON.parse(JSON.stringify(value));
+    }
+
+    function makeState(item) {
+      return {
+        item,
+        original: clone(item.records || []),
+        records: clone(item.records || []),
+        crmText: item.crm_masters ? JSON.stringify(item.crm_masters, null, 2) : '',
+        crmStale: false,
+        dirtyEl: null,
+        postEl: null,
+        postText: '',
+      };
+    }
+
+    function renderSummary(data) {
+      resultsEl.style.display = 'block';
+      summaryEl.innerHTML = '';
+      [
+        ['Total', data.total],
+        ['Succeeded', data.succeeded],
+        ['Passed', data.passed],
+        ['Failed validation', data.failed_validation],
+        ['Avg score', data.average_score],
+      ].forEach(([label, value]) => {
+        const box = el('div', 'stat');
+        box.appendChild(el('b', null, String(value)));
+        box.appendChild(document.createTextNode(label));
+        summaryEl.appendChild(box);
+      });
+    }
+
+    function renderAll() {
+      resultsEl.style.display = 'block';
+      fileListEl.innerHTML = '';
+      files.forEach((state, index) => fileListEl.appendChild(renderFile(state, index)));
+    }
+
+    function renderFile(state, index) {
+      const { item } = state;
+      const cls = !item.success ? 'fail' : (item.passed ? 'pass' : 'warn');
+      const badgeText = !item.success ? 'FAIL' : (item.passed ? 'PASS' : 'REVIEW');
+      const card = el('div', 'file-row ' + cls);
+
+      const head = el('div');
+      head.appendChild(el('strong', null, item.filename));
+      head.appendChild(document.createTextNode(' '));
+      head.appendChild(el('span', 'badge ' + (item.passed ? 'pass' : 'fail'), badgeText));
+      head.appendChild(document.createTextNode(
+        ' score ' + item.score + ' · ' + item.record_count + ' record(s) · ' + item.processing_ms + ' ms '));
+      state.dirtyEl = el('span', 'badge edited', 'unsaved edits');
+      state.dirtyEl.style.display = isDirty(state) ? 'inline-block' : 'none';
+      head.appendChild(state.dirtyEl);
+      card.appendChild(head);
+
+      if (item.error) {
+        card.appendChild(el('p', 'error', item.error));
+      }
+
+      const issues = (item.validation && item.validation.issues) || [];
+      if (issues.length) {
+        const ul = el('ul', 'issues');
+        issues.forEach((issue) => {
+          const li = el('li', issue.level, issue.level + ': ' + issue.message);
+          ul.appendChild(li);
+        });
+        card.appendChild(ul);
+        card.appendChild(el('p', 'sub', 'Validator messages are read-only; correct the values below.'));
+      }
+
+      if (!item.success) {
+        return card;
+      }
+
+      state.records.forEach((rec, ri) => card.appendChild(renderRecord(state, index, ri)));
+
+      const actions = el('div', 'actions');
+      actions.appendChild(actionButton('Rebuild CRM JSON from fields', () => rebuildCrm(state)));
+      actions.appendChild(actionButton('Reset to extracted values', () => {
+        state.records = clone(state.original);
+        state.crmText = item.crm_masters ? JSON.stringify(item.crm_masters, null, 2) : '';
+        state.crmStale = false;
+        renderAll();
+      }));
+      actions.appendChild(actionButton('Download corrected records (JSON)', () => {
+        download(item.filename.replace(/\.pdf$/i, '') + '_records.json', JSON.stringify(state.records, null, 2));
+      }));
+      actions.appendChild(actionButton('Download CRM JSON', () => {
+        const text = crmTextarea.value;
+        try {
+          JSON.parse(text);
+        } catch (err) {
+          statusEl.textContent = 'CRM JSON is not valid: ' + err.message;
+          return;
+        }
+        download(item.filename.replace(/\.pdf$/i, '') + '_crm.json', text);
+      }));
+      const postBtn = actionButton('Post to Dynamics 365...', () => postToDynamics(state, item.filename, crmTextarea, postBtn));
+      postBtn.classList.add('danger');
+      actions.appendChild(postBtn);
+      card.appendChild(actions);
+      state.postEl = el('pre', 'result');
+      state.postEl.textContent = state.postText;
+      card.appendChild(state.postEl);
+
+      const crmDetails = el('details');
+      crmDetails.appendChild(el('summary', null, 'CRM JSON (editable)'));
+      const crmTextarea = el('textarea', 'crm');
+      crmTextarea.value = state.crmText;
+      crmTextarea.oninput = () => {
+        state.crmText = crmTextarea.value;
+        setValidity(crmTextarea, crmTextarea.value);
+      };
+      crmDetails.appendChild(crmTextarea);
+      card.appendChild(crmDetails);
+
+      if (item.raw_text_preview) {
+        const rawDetails = el('details');
+        rawDetails.appendChild(el('summary', null, 'OCR text preview (editable)'));
+        const raw = el('textarea');
+        raw.value = item.raw_text_preview;
+        rawDetails.appendChild(raw);
+        card.appendChild(rawDetails);
+      }
+
+      return card;
+    }
+
+    function renderRecord(state, index, ri) {
+      const rec = state.records[ri];
+      const box = el('section', 'record');
+      box.appendChild(el('h4', null,
+        'Record ' + (ri + 1) + ' of ' + state.records.length + ' · B/L ' + (rec.mesco_masterblno || '-')));
+
+      const grid = el('div', 'fields');
+      Object.keys(rec).forEach((key) => {
+        if (key === 'containers') return;
+        const value = rec[key];
+        if (isScalar(value)) {
+          grid.appendChild(scalarField(state, index, rec, key));
+        } else {
+          grid.appendChild(jsonField(state, rec, key));
+        }
+      });
+      box.appendChild(grid);
+      box.appendChild(renderContainers(state, index, rec));
+      return box;
+    }
+
+    function scalarField(state, index, rec, key) {
+      const wrap = el('label', 'fld');
+      wrap.appendChild(el('span', null, key));
+      const value = rec[key];
+
+      if (typeof value === 'boolean') {
+        const box = el('input');
+        box.type = 'checkbox';
+        box.checked = value;
+        box.onchange = () => { rec[key] = box.checked; touch(state); };
+        wrap.appendChild(box);
+        return wrap;
+      }
+
+      const input = el('input');
+      input.type = 'text';
+      input.value = value == null ? '' : String(value);
+      const numeric = typeof value === 'number';
+      input.oninput = () => {
+        rec[key] = coerce(input.value, numeric);
+        touch(state);
+      };
+      wrap.appendChild(input);
+      return wrap;
+    }
+
+    function jsonField(state, rec, key) {
+      const wrap = el('label', 'fld wide');
+      wrap.appendChild(el('span', null, key + ' (JSON)'));
+      const ta = el('textarea');
+      ta.value = JSON.stringify(rec[key], null, 2);
+      ta.oninput = () => {
+        try {
+          rec[key] = JSON.parse(ta.value);
+          setValidity(ta, '');
+          touch(state);
+        } catch (err) {
+          setValidity(ta, ta.value, true);
+        }
+      };
+      wrap.appendChild(ta);
+      return wrap;
+    }
+
+    function renderContainers(state, index, rec) {
+      const box = el('div', 'containers');
+      box.appendChild(el('h4', null, 'Containers'));
+      if (!Array.isArray(rec.containers)) {
+        rec.containers = [];
+      }
+      const table = el('table', 'containers');
+      const headRow = el('tr');
+      CONTAINER_COLUMNS.forEach((col) => headRow.appendChild(el('th', null, col.label)));
+      headRow.appendChild(el('th', null, ''));
+      table.appendChild(el('thead')).appendChild(headRow);
+
+      const tbody = el('tbody');
+      rec.containers.forEach((container, ci) => {
+        const row = el('tr');
+        CONTAINER_COLUMNS.forEach((col) => {
+          const cell = el('td');
+          const input = el('input');
+          input.type = 'text';
+          input.value = container[col.key] == null ? '' : String(container[col.key]);
+          input.setAttribute('aria-label', col.label + ' for container ' + (ci + 1));
+          input.oninput = () => {
+            const numeric = typeof container[col.key] === 'number';
+            container[col.key] = coerce(input.value, numeric);
+            if (ci === 0 && (col.key === 'container_number' || col.key === 'seal_number')) {
+              rec[col.key] = container[col.key];
+            }
+            touch(state);
+          };
+          cell.appendChild(input);
+          row.appendChild(cell);
+        });
+        const removeCell = el('td');
+        const remove = el('button', 'small danger', 'Remove');
+        remove.type = 'button';
+        remove.onclick = () => {
+          rec.containers.splice(ci, 1);
+          touch(state);
+          renderAll();
+        };
+        removeCell.appendChild(remove);
+        row.appendChild(removeCell);
+        tbody.appendChild(row);
+      });
+      table.appendChild(tbody);
+      box.appendChild(table);
+
+      const add = el('button', 'small secondary', 'Add container');
+      add.type = 'button';
+      add.onclick = () => {
+        rec.containers.push({
+          container_number: null, seal_number: null, container_type: null,
+          packages: null, gross_weight_kg: null, measurement_cbm: null,
+        });
+        touch(state);
+        renderAll();
+      };
+      box.appendChild(add);
+      return box;
+    }
+
+    async function rebuildCrm(state) {
+      statusEl.textContent = 'Rebuilding CRM JSON from edited fields...';
+      try {
+        const res = await fetch(API_BASE + '/test/pdf/rebuild-crm', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ records: state.records }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          statusEl.textContent = 'Rebuild failed: ' + (data.detail || res.statusText);
+          return;
+        }
+        state.crmText = JSON.stringify(data.crm_masters, null, 2);
+        state.crmStale = false;
+        statusEl.textContent = 'CRM JSON rebuilt from the edited fields.';
+        renderAll();
+      } catch (err) {
+        statusEl.textContent = 'Rebuild request failed: ' + err.message;
+      }
+    }
+
+    async function postToDynamics(state, filename, crmTextarea, btn) {
+      if (state.crmStale) {
+        statusEl.textContent = 'Fields were edited since the CRM JSON was last rebuilt. Click "Rebuild CRM JSON from fields" before posting.';
+        return;
+      }
+      let masters;
+      try {
+        masters = JSON.parse(crmTextarea.value);
+      } catch (err) {
+        statusEl.textContent = 'CRM JSON is not valid: ' + err.message;
+        return;
+      }
+      if (!Array.isArray(masters) || masters.length === 0) {
+        statusEl.textContent = 'There is no CRM JSON to post for this file.';
+        return;
+      }
+      const confirmed = window.confirm(
+        'Post ' + masters.length + ' operation(s) from ' + filename + ' to Dynamics 365 (production)?\n\n' +
+        'This creates or updates records in Dataverse. Existing matching operations are reused, not duplicated.'
+      );
+      if (!confirmed) {
+        statusEl.textContent = 'Post cancelled. Nothing was sent to Dynamics.';
+        return;
+      }
+
+      btn.disabled = true;
+      statusEl.textContent = 'Posting to Dynamics 365...';
+      try {
+        const res = await fetch(API_BASE + '/test/pdf/post-dynamics', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ crm_masters: masters }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          statusEl.textContent = 'Post failed: ' + (data.detail || res.statusText);
+          return;
+        }
+        const summary = (data.results || []).map((r) => r.success
+          ? 'posted (master id ' + ((r.result && r.result.master_id) || '-') + ')'
+          : 'failed: ' + r.error).join('; ');
+        statusEl.textContent = (data.success ? 'Posted. ' : 'Posted with errors. ') + summary;
+        state.postText = JSON.stringify(data, null, 2);
+        if (state.postEl) state.postEl.textContent = state.postText;
+      } catch (err) {
+        statusEl.textContent = 'Post request failed: ' + err.message;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    function isScalar(value) {
+      return value === null || ['string', 'number', 'boolean'].includes(typeof value);
+    }
+
+    function coerce(text, numeric) {
+      const trimmed = text.trim();
+      if (trimmed === '') return null;
+      if (numeric) {
+        const n = Number(trimmed);
+        return Number.isFinite(n) ? n : trimmed;
+      }
+      return text;
+    }
+
+    function isDirty(state) {
+      return JSON.stringify(state.records) !== JSON.stringify(state.original);
+    }
+
+    function touch(state) {
+      state.crmStale = true;
+      if (state.dirtyEl) {
+        state.dirtyEl.style.display = isDirty(state) ? 'inline-block' : 'none';
+      }
+    }
+
+    function setValidity(node, text, forceBad) {
+      let bad = !!forceBad;
+      if (!forceBad && node.classList.contains('crm') && text.trim() !== '') {
+        try { JSON.parse(text); } catch (err) { bad = true; }
+      }
+      node.classList.toggle('bad', bad);
+    }
+
+    function actionButton(label, onClick) {
+      const btn = el('button', 'small', label);
+      btn.type = 'button';
+      btn.onclick = onClick;
+      return btn;
+    }
+
+    function download(filename, text) {
+      const blob = new Blob([text], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const link = el('a');
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    }
+
+    function el(tag, cls, text) {
+      const node = document.createElement(tag);
+      if (cls) node.className = cls;
+      if (text != null) node.textContent = text;
+      return node;
+    }
+  </script>
+</body>
+</html>

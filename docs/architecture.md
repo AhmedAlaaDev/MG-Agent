@@ -17,7 +17,7 @@ Core (app.core) is shared configuration used by every layer.
 from app.main import app
 ```
 
-`app/main.py` builds the FastAPI instance and includes routers. Docker, Vercel, Railway, and `uvicorn main:app` are unchanged.
+`app/main.py` builds the FastAPI instance and includes routers. The Docker image and local `uvicorn main:app` command use this ASGI shim.
 
 ## Directory map
 

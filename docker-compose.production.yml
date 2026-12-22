@@ -1,0 +1,32 @@
+services:
+  extractor:
+    image: mgopbl-extractor:${IMAGE_TAG:?IMAGE_TAG is required}
+    container_name: mgopbl-extractor-prod
+    restart: unless-stopped
+    env_file:
+      - /home/deploy/apps/mgopbl-extractor/.env.production
+    environment:
+      PORT: '8080'
+      TESSERACT_CMD: /usr/bin/tesseract
+      # 2 CPUs per container (cpus below). Measured: 4 workers on 2 CPUs gave 123 files/s; 2 gave 276.
+      RCL_EXTRACT_WORKERS: '2'
+    ports:
+      - '127.0.0.1:8000:8080'
+    volumes:
+      - mgopbl-extractor-audit-prod:/app/upload_audit
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=5)
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    mem_limit: 1g
+    cpus: 2.0
+
+volumes:
+  mgopbl-extractor-audit-prod:
+    name: mgopbl-extractor-audit-prod

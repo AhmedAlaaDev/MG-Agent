@@ -1251,6 +1251,41 @@ def is_house_bl_type(bl_type: Any) -> bool:
     return normalize_bl_type(str(bl_type) if bl_type is not None else "master") == "house"
 
 
+def unwrap_single_house(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    A House B/L posted as a master-shaped wrapper around one nested house (the
+    review screen's shape): return that house alone, so the wrapper never becomes
+    an operation. The house keeps its own values and the wrapper fills the rest.
+    The master is named by the wrapper's "Linked master B/L", else the house's,
+    else the wrapper's own B/L number.
+    """
+    houses = payload.get(MASTER_HOUSES_KEY) or []
+    if len(houses) != 1:
+        return payload
+    own = {k: v for k, v in houses[0].items() if _has(v) and k != HOUSE_MASTER_KEY}
+    house = {k: v for k, v in payload.items() if k != MASTER_HOUSES_KEY}
+    house.update(own)
+
+    hbl = str(own.get("mesco_masterblno") or own.get("mesco_houseblno") or "").strip()
+    wrapper_bl = str(payload.get("mesco_masterblno") or "").strip()
+    link_bl = (
+        payload.get("mesco_masterbllinkno")
+        or own.get("mesco_masterbllinkno")
+        or (wrapper_bl if wrapper_bl.upper() != hbl.upper() else "")
+    )
+    for key, value in (
+        ("mesco_masterblno", hbl),
+        ("mesco_houseblno", hbl),
+        ("mesco_masterbllinkno", link_bl),
+    ):
+        if value:
+            house[key] = value
+        else:
+            house.pop(key, None)
+    house["mesco_bltype"] = HOUSE_BL_TYPE
+    return house
+
+
 def prepare_standalone_house_upload(payload: Dict[str, Any]) -> None:
     """
     House-only uploads (no nested master in the payload) must expose cargo on

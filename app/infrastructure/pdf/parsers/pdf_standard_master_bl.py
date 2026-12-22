@@ -12,6 +12,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.domain.rules.validator import extract_acid_regex, extract_bl_number_regex, is_likely_bl_number
+from app.infrastructure.pdf.parsers.pdf_amass_multi_bl import detect_amass_multi_bl
 
 
 _MASTER_BL_TOKEN_RE = re.compile(r"\b(?=[A-Z0-9-]{5,25}\b)(?=[A-Z0-9-]*\d)[A-Z]{2,8}[A-Z0-9-]*\b", re.I)
@@ -136,12 +137,75 @@ def _clean_lines(section: str) -> List[str]:
     return lines
 
 
+_CLAUSE_TEXT_RE = re.compile(
+    r"\b(?:DEMURRAGE|DETENTION|TARIFF|FREE\s+TIME|BERTHING|RECEIVERS?|RESTITUTION|STORAGE|"
+    r"CONTAINERS?\s+(?:ARE|IS|AFTER|SHOULD|HAS)|CARRIERS?\s+(?:APPLICABLE|TERMINAL|OPTION|RISK)|"
+    r"SHALL\s+BE|THE\s+CARGO|NOTIFIED)\b",
+    re.I,
+)
+_LABEL_NOISE_RE = re.compile(r"\b(?:PAGE\s+\d+\s+OF\s+\d+|BKG\s*NO|BOOKING\s*NO|B\s*/\s*L\s*NO)\b", re.I)
+_STREET_RE = re.compile(r"\b(?:STREET|BUILDING|BULIDING|BLDG|FLOOR|ROAD|AVENUE|CAD|NR)\b|\bNO\.?\s*\d", re.I)
+_BOOKING_LABEL_RE = re.compile(
+    r"\b(?:BKG|BOOKING)\s*(?:NO|NUMBER|REF(?:ERENCE)?)?\.?\s*[:#]?\s*([A-Z0-9][A-Z0-9-]{4,24})\b",
+    re.I,
+)
+_PAYMENT_TERM_RE = re.compile(r"^(?:PREPAID|COLLECT|ORIGIN|DESTINATION|FREIGHT\s+\w+)$", re.I)
+_CORE_MASTER_FIELDS = (
+    "mesco_masterblno",
+    "mesco_shipper",
+    "mesco_consignee",
+    "mesco_vessel",
+    "mesco_origin",
+    "mesco_destination",
+)
+
+
+def _is_plausible_party_name(name: Optional[str]) -> bool:
+    """A party name is letters only: digits, street words or clause wording mean the wrong block was read."""
+    if not name or len(name) < 3:
+        return False
+    if re.search(r"\d", name) or _STREET_RE.search(name):
+        return False
+    return not (_CLAUSE_TEXT_RE.search(name) or _LABEL_NOISE_RE.search(name))
+
+
+def _gate_party(
+    name: Optional[str],
+    address: Optional[str],
+    contact: Optional[str],
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Drop a whole party block when its name is implausible; drop clause or label noise from address/contact."""
+    if not _is_plausible_party_name(name):
+        return None, None, None
+    if address and (_CLAUSE_TEXT_RE.search(address) or _LABEL_NOISE_RE.search(address)):
+        address = None
+    if contact and (_CLAUSE_TEXT_RE.search(contact) or _LABEL_NOISE_RE.search(contact)):
+        contact = None
+    return name, address, contact
+
+
+def _extract_booking_number(text: str) -> Optional[str]:
+    for m in _BOOKING_LABEL_RE.finditer(text or ""):
+        token = m.group(1).upper()
+        if re.search(r"\d", token):
+            return token
+    return None
+
+
+def standard_master_bl_gaps(record: Dict[str, Any]) -> List[str]:
+    """Core master fields a direct parse could not supply. Non-empty means the LLM path should decide."""
+    return [key for key in _CORE_MASTER_FIELDS if not record.get(key)]
+
+
 def _parse_float(value: Any) -> Optional[float]:
     text = re.sub(r"[^\d.,]", "", str(value or ""))
     if not text:
         return None
     if "," in text and "." in text:
-        text = text.replace(",", "")
+        if text.rfind(",") > text.rfind("."):
+            text = text.replace(".", "").replace(",", ".")  # 7.616,000 -> 7616.000
+        else:
+            text = text.replace(",", "")  # 7,616.000 -> 7616.000
     elif "," in text:
         text = text.replace(",", ".")
     try:
@@ -204,11 +268,11 @@ def _extract_master_bl(text: str) -> Optional[str]:
 
 def _extract_voyage(text: str, master_bl: Optional[str]) -> Optional[str]:
     for section in (_visual_section(text), _block_order_section(text), text or ""):
-        m = re.search(r"VOYAGE\s+NUMBER\s*(?P<body>.{0,180})", section, re.I | re.S)
+        m = re.search(r"VOYAGE\s+(?:NUMBER|NO\.?)\s*(?P<body>.{0,180})", section, re.I | re.S)
         if not m:
             m = re.search(r"OCEAN\s+VESSEL\s*/\s*VOYAGE(?P<body>.{0,260})", section, re.I | re.S)
         if not m:
-            slash = re.search(r"/\s*(?P<voyage>[A-Z0-9]{5,15})\b", section, re.I)
+            slash = re.search(r"/\s*(?P<voyage>(?=[A-Z0-9]*\d)[A-Z0-9]{5,15})\b", section, re.I)
             if slash:
                 return slash.group("voyage").upper()
             continue
@@ -554,23 +618,36 @@ def _extract_issuing_agent(text: str) -> Optional[str]:
 
 
 def _extract_shipping_line(text: str) -> Optional[str]:
-    m = re.search(r"\bCARRIER\s*:\s*([A-Z][A-Z0-9 .,&'-]{3,80})", text or "", re.I)
+    # Same-line only: "As Carrier:" followed by a newline and "Prepaid" is not a carrier name.
+    m = re.search(r"\bCARRIER[ \t]*:[ \t]*([A-Z][A-Z0-9 .,&'-]{3,80})", text or "", re.I)
     if m:
         carrier = _clean(m.group(1), 120)
+        if carrier and _PAYMENT_TERM_RE.match(carrier):
+            carrier = None
         if carrier and re.search(r"\bCMA\s+CGM\b", carrier, re.I):
             return "CMA CGM"
-        return carrier
+        if carrier:
+            return carrier
     if re.search(r"\bCMA\s+CGM\b", text or "", re.I):
         return "CMA CGM"
     return None
 
 
+_HS_TOKEN = r"\d[\d.]{4,16}\d"
+_HS_LIST_RE = re.compile(
+    rf"H\.?\s*S\.?\s*CODE\s*:?\s*({_HS_TOKEN}(?:\s*/\s*{_HS_TOKEN})*)",
+    re.I,
+)
+
+
 def _extract_hs_codes(text: str) -> Optional[str]:
+    """HS codes after an "HS CODE" label, dotted (4821.10.10.0000) or plain, single or "/"-separated."""
     codes: List[str] = []
-    for m in re.finditer(r"H\.?\s*S\.?\s*CODE\s*:?\s*([0-9]{6,12})", text or "", re.I):
-        code = m.group(1)
-        if code not in codes:
-            codes.append(code)
+    for m in _HS_LIST_RE.finditer(text or ""):
+        for token in re.split(r"\s*/\s*", m.group(1)):
+            code = token.replace(".", "")
+            if 6 <= len(code) <= 12 and code not in codes:
+                codes.append(code)
     return ", ".join(codes) if codes else None
 
 
@@ -695,6 +772,8 @@ def is_standard_master_bl(text: str) -> bool:
         return False
     if re.search(r"\b(?:MANIFEST|DEBIT\s+NOTE|SEA\s+WAY\s*BILL|SEA\s+WAYBILL)\b", upper):
         return False
+    if detect_amass_multi_bl(text):
+        return False  # several house B/Ls in one file: read per B/L, not as one master
     return bool(_extract_master_bl(text))
 
 
@@ -708,8 +787,9 @@ def parse_standard_master_bl(text: str) -> Optional[Dict[str, Any]]:
 
     voyage = _extract_voyage(text, master_bl)
     shipper, shipper_address = _extract_shipper(text, master_bl, voyage)
-    consignee, consignee_address, consignee_contact = _extract_consignee(text)
-    notify, notify_address, notify_contact = _extract_notify(text)
+    shipper, shipper_address, _ = _gate_party(shipper, shipper_address, None)
+    consignee, consignee_address, consignee_contact = _gate_party(*_extract_consignee(text))
+    notify, notify_address, notify_contact = _gate_party(*_extract_notify(text))
     vessel, origin, destination, delivery = _extract_route_vessel(text)
     place_receipt = _extract_place_of_receipt(text)
     container, packages, package_unit, gross, volume = _extract_container(text)
@@ -727,7 +807,7 @@ def parse_standard_master_bl(text: str) -> Optional[Dict[str, Any]]:
         "document_type": "Bill of Lading",
         "extraction_method": "pdf_standard_master_bl_direct",
         "mesco_masterblno": master_bl,
-        "mesco_bookingnumber": master_bl,
+        "mesco_bookingnumber": _extract_booking_number(text) or master_bl,
         "mesco_transporttype": 300000000,
         "mesco_loadtype": 300000001 if is_lcl else 300000000,
         "mesco_consolidation": bool(re.search(r"\bCONSOLIDATED\s+CARGO\b", text, re.I)),

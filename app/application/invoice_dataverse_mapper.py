@@ -81,15 +81,23 @@ LOOKUP_ALIASES: Dict[str, Dict[str, str]] = {
         "SHANGHAIWECANINTERNATIONALLOGISTICSCOLTD": "We-Can International Logistics",
     },
     "service": {
+        "STORAGE": "Storage Service",
         "ADMINFEES": "Admin Fees",
+        "ADMINISTRATIVEFEES": "Admin Fees",
+        "ADMINISTRATIVEEXPENSES": "Admin Fees",
         "AGREEMENTREBATE": "Rebate",
         "CREDITTS": "Transfer Charges",
+        "DISCHARGECHARGES": "Discharge Fees",
         "EXWORK": "Sea Freight + Exwork",
         "FOBOCEANFREIGHT": "Sea Freight",
+        "OCEANFREIGHT": "Sea Freight",
         "LOADINGUNLOADING": "Loading Charges",
         "PCS": "PCS Port Congestion Surcharges",
         "THC": "THC",
         "LSS": "LSS - Low Sulphur Surcharge",
+        "CFS": "CFS - Container Freight Station",
+        "PSS": "PSS- Peak Season Surcharge",
+        "REFUND": "Refund / Kick Back",
     },
 }
 
@@ -264,7 +272,7 @@ def resolve_unique_lookup_candidates(
 
 def canonical_service_label(value: Any) -> str:
     """Map document charge wording to an exact Dynamics service label."""
-    source = str(value or "").strip()
+    source = re.sub(r"\s*\([^)]*[\u0600-\u06FF][^)]*\)", "", str(value or "")).strip()
     key = normalize_label(source)
     if "THC" in key and ("LCL" in key or "FEE" in key):
         return "THC"

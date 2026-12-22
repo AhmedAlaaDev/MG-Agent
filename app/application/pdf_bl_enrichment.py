@@ -857,7 +857,16 @@ def _is_plausible_consignee_name(name: str) -> bool:
         return False
     if upper.startswith("TEL ") or upper.startswith("TEL:"):
         return False
+    if _PARTY_CLAUSE_NOISE_RE.search(upper) or re.search(r"\b(?:STREET|BULIDING|BUILDING|FLOOR)\b|\bNR\s*\d", upper):
+        return False
     return True
+
+
+_PARTY_CLAUSE_NOISE_RE = re.compile(
+    r"\b(?:DEMURRAGE|DETENTION|TARIFF|FREE\s+TIME|RECEIVERS?|CONTAINERS?\s+(?:ARE|IS|AFTER)|"
+    r"CARRIERS?\s+(?:APPLICABLE|TERMINAL|OPTION)|BOOKING\s+RESERVATION|SHALL\s+BE)\b",
+    re.I,
+)
 
 
 _BOGUS_PARTY_ADDRESS_RE = re.compile(
@@ -887,6 +896,8 @@ def _is_plausible_party_address(addr: Optional[str]) -> bool:
         return False
     upper = text.upper()
     if upper in {"PACKAGES", "PACKAGE(S)", "OF PACKAGES", "PACKAGE", "COUPLING"}:
+        return False
+    if _PARTY_CLAUSE_NOISE_RE.search(upper):
         return False
     if re.fullmatch(r"[A-Z\s()./\-]{3,40}", upper) and not _ADDRESS_SIGNAL_RE.search(text):
         return False
@@ -1222,9 +1233,41 @@ def _extract_mesco_consignee_block(text: str) -> Dict[str, Optional[str]]:
     return {"name": name[:200], "address": address or None}
 
 
+def _same_party(first: Optional[str], second: Optional[str]) -> bool:
+    def norm(value: Optional[str]) -> str:
+        return re.sub(r"[^A-Z0-9]", "", (value or "").upper())
+
+    return bool(norm(first)) and norm(first) == norm(second)
+
+
+_CONSIGNEE_BESIDE_AGENT_RE = re.compile(
+    r"Consignee\s*\(\s*if\s*'?\s*to\s+order\s*'?\s*so\s+indicate\s*\)\s*Delivery\s+Agent\s*\n([^\n]+)",
+    re.I,
+)
+_DELIVERY_AGENT_TAIL_RE = re.compile(r"\s+MARINE\s+AND\s+ENGINEERING\s+SERVICES\b.*$", re.I)
+
+
+def _extract_consignee_beside_delivery_agent(page1: str) -> Dict[str, Optional[str]]:
+    """
+    Two-column form whose header reads `Consignee(if'to Order' so indicate) Delivery Agent`: the next line holds the
+    consignee name on the left and the MESCO delivery agent on the right. Name only; the address stays as read.
+    """
+    m = _CONSIGNEE_BESIDE_AGENT_RE.search(page1 or "")
+    if not m:
+        return {}
+    name = re.sub(r"\s+", " ", _DELIVERY_AGENT_TAIL_RE.sub("", m.group(1))).strip()
+    if not _is_plausible_consignee_name(name):
+        return {}
+    return {"name": name[:200], "address": None}
+
+
 def extract_consignee_block(text: str) -> Dict[str, Optional[str]]:
     """Consignee name and street address (never the delivery agent / MESCO block)."""
     page1 = _page1_text(text)
+
+    beside_agent = _extract_consignee_beside_delivery_agent(page1)
+    if beside_agent:
+        return beside_agent
 
     mesco_cnee = _extract_mesco_consignee_block(text)
     if mesco_cnee:
@@ -1655,7 +1698,10 @@ def enrich_bl_from_pdf_text(data: Dict[str, Any], raw_text: str) -> Dict[str, An
 
     page1 = _page1_text(raw_text)
     consignee_block = extract_consignee_block(raw_text)
-    if consignee_block.get("name"):
+    if _same_party(consignee_block.get("name"), data.get("mesco_shippernamecontactno")):
+        # The shipper block was read as the consignee; keep what the record already has.
+        consignee_block = {}
+    if consignee_block.get("name") and _is_plausible_consignee_name(consignee_block["name"]):
         data["mesco_consigneenamecontactno"] = consignee_block["name"]
     if consignee_block.get("address"):
         data["mesco_consigneeaddress"] = sanitize_party_address(consignee_block["address"])

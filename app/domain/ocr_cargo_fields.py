@@ -4,10 +4,16 @@ Supplementary OCR for cargo-table fields missing from main page OCR (e.g. gross 
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import Optional
 
-from app.infrastructure.pdf.ocr_extractor import preprocess_for_ocr, render_pdf_pages
+import fitz
+import pytesseract
+
+from app.infrastructure.observability.extraction_diagnostics import count_ocr_run, note_ocr_reason
+
+logger = logging.getLogger(__name__)
 
 
 def _parse_weight_kg(text: str) -> Optional[str]:
@@ -33,9 +39,10 @@ def extract_gross_weight_from_page_pdf(
     page_no: int,
     page_text: str = "",
 ) -> Optional[str]:
-    """Re-OCR the cargo table band when gross weight is absent from merged page text."""
-    from app.infrastructure.pdf.ocr_extractor import _ocr_text
+    """Re-OCR the cargo table band when gross weight is absent from merged page text.
 
+    OCR is supplementary here: a missing Tesseract, a timeout or an OCR error leaves the weight empty for review.
+    """
     found = extract_gross_weight_from_page_text(page_text)
     if found:
         return found
@@ -43,15 +50,22 @@ def extract_gross_weight_from_page_pdf(
     if not pdf_bytes or page_no < 1:
         return None
 
+    note_ocr_reason("gross_weight_missing")
+    count_ocr_run()
     try:
-        images = render_pdf_pages(pdf_bytes, dpi=360)
-    except Exception:
+        return _ocr_gross_weight_band(pdf_bytes, page_no)
+    except (pytesseract.TesseractError, pytesseract.TesseractNotFoundError, RuntimeError, OSError) as exc:
+        logger.warning("Gross weight OCR skipped: %s", type(exc).__name__)
         return None
 
-    if page_no > len(images):
-        return None
 
-    image = images[page_no - 1]
+def _ocr_gross_weight_band(pdf_bytes: bytes, page_no: int) -> Optional[str]:
+    from app.infrastructure.pdf.ocr_extractor import _ocr_text, _page_image, preprocess_for_ocr
+
+    with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
+        if page_no > len(doc):
+            return None
+        image = _page_image(doc[page_no - 1], 360)
     width, height = image.size
     bands = [
         (0.04, 0.36, 0.96, 0.50),

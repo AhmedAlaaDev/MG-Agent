@@ -1,22 +1,36 @@
 """Invoice / debit-note extraction and Dynamics cost-posting routes."""
 
+import asyncio
+import contextvars
+import copy
+import functools
+import io
 import json
 import logging
 import os
 import re
 import tempfile
+import time
+import weakref
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
-from typing import Any, Dict, List, Optional
-from uuid import UUID
+from typing import Any, Callable, Dict, List, Literal, NamedTuple, Optional
+from uuid import UUID, uuid4
+
+from requests import HTTPError
 
 logger = logging.getLogger(__name__)
+progress_logger = logging.getLogger("uvicorn.error")
 
 from fastapi import APIRouter, Body, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from pydantic import BaseModel
+from PIL import Image
+from starlette.concurrency import run_in_threadpool
 
 from app.infrastructure.dataverse.client_service import DataverseClientService, RetryConfig
 from app.infrastructure.dataverse.uploader import (
@@ -44,7 +58,19 @@ from app.application.invoice_dataverse_mapper import (
 from app.infrastructure.dataverse.field_limits import cap_nested_payload
 from app.api.routers.tariffs import get_vendor_tariffs
 
-from app.infrastructure.spreadsheet.spreadsheet_extractor import extract_document_text_professionally
+from app.infrastructure.spreadsheet.spreadsheet_extractor import extract_document_text_layer, extract_document_text_professionally
+from app.infrastructure.pdf.pdf_extractor import PDF_WITHOUT_TEXT_PLACEHOLDER
+from app.infrastructure.observability.extraction_diagnostics import note_extraction_method, note_ocr_reason, submit_in_context, track_extraction
+from app.application.financial_documents import (
+    document_from_invoice_result,
+    extract_financial_documents,
+    fill_missing_payable_currency,
+    merge_repeated_charges,
+    to_decimal,
+    to_invoice_payload,
+)
+from app.application.shipment_references import EVIDENCE_KEY, boundary_evidence, ensure_warning_lists, finalize_shipment_references, reject_container_bill_of_lading
+from app.application.operation_reference_match import find_operation_candidates, references_match
 from app.infrastructure.ai.ai_extractor import MULTI_BL_JSON_SCHEMA, SYSTEM_PROMPT, extract_with_azure_openai
 from app.application.document_parser import parse_document_intelligently
 from app.application.pdf_batch_processor import process_pdf_bytes
@@ -86,11 +112,54 @@ from app.infrastructure.pdf.parsers.pdf_sea_waybill import (
     parse_consolidation_sea_waybill,
 )
 from app.infrastructure.audit.upload_audit import audit_store
+from app.infrastructure.observability.event_log import EVENTS, bind_job
 
-from app.api.schemas import InvoiceExtractResponse, MultiInvoiceExtractResponse, MultiInvoiceGroupResult
+from app.api.schemas import FinancialDocumentsResponse, InvoiceExtractResponse, MultiInvoiceExtractResponse, MultiInvoiceGroupResult
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+INVOICE_REVIEW_OCR_DPI = 200
+# Reading printed fields from one page needs little reasoning; the default thinking made each call ~4x slower.
+INVOICE_REVIEW_THINKING_BUDGET = 1024
+# Scanned invoices are enriched one page group per call, so all of them can run at once.
+INVOICE_REVIEW_AI_WORKERS = 10
+_FINANCIAL_REVIEW_JOBS: Dict[str, Dict[str, Any]] = {}
+_FINANCIAL_REVIEW_TASKS: set[asyncio.Task[None]] = set()
+# The job the current review task belongs to; unset for the synchronous review route.
+_REVIEW_JOB: ContextVar[Optional[Dict[str, Any]]] = ContextVar("invoice_review_job", default=None)
+_FINANCIAL_REVIEW_JOB_TTL = 15 * 60
+# Reviews in progress in this process; each one holds its PDF in memory.
+_FINANCIAL_REVIEW_ACTIVE_LIMIT = 20
+_FINANCIAL_REVIEW_STORED_LIMIT = 100
+# Reviews that run at once (settings.invoice_review_concurrency), one semaphore per event loop.
+_FINANCIAL_REVIEW_SLOTS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
+# OCR and page rendering are CPU bound, so they run one per CPU
+# (cpus: 2.0 in docker-compose.production.yml). Gemini and Dynamics waits
+# stay outside this pool, so many reviews make progress at once.
+_REVIEW_CPU_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="invoice-review-cpu")
+# Gemini page reads wait on the network, not the CPU, so they share a wider pool across uploads.
+_REVIEW_AI_POOL = ThreadPoolExecutor(max_workers=16, thread_name_prefix="invoice-review-ai")
+# A scanned upload larger than this is not read page by page ahead of OCR.
+_PREFETCH_PAGE_LIMIT = 40
+_SCANNED_INVOICE_PROMPT = "Scanned financial invoice. Extract its printed header, vendor tax registration, every charge, currency, subtotal, tax, and payable total."
+# Dynamics operation searches run at once per review.
+_OPERATION_MATCH_WIDTH = 4
+
+
+class _ReviewReferences(NamedTuple):
+    client: Any
+    references: Dict[str, List[Dict[str, Any]]]
+    errors: List[str]
+    warning: Optional[str]
+
+
+class FinancialReviewJobStart(BaseModel):
+    job_id: str
+
+
+class FinancialReviewJobStatus(BaseModel):
+    status: Literal["running", "completed"]
+    result: Optional[FinancialDocumentsResponse] = None
 
 def _extract_wecan_excel_invoice(file_bytes: bytes, filename: str) -> Dict[str, Any]:
     """Deterministically parse a legacy WE-CAN .xls/.xlsx invoice workbook."""
@@ -222,6 +291,40 @@ def _ensure_invoice_container(
 
 def _clean_invoice_bl(value: Any) -> str:
     return re.sub(r"[^A-Z0-9]", "", str(value or "").upper())
+
+
+_OPERATION_TYPE_BY_KIND = {"master": 886150001, "house": 886150002}
+
+
+def _resolve_invoice_operation(client: Any, reference: Any, kind: str) -> Dict[str, Any]:
+    """Multi-HBL lookup through the shared reference matcher.
+
+    Returns ``{"row", "candidates", "match_method", "error"}``. ``row`` is set only
+    when exactly one active operation of ``kind`` ("master"/"house") matches;
+    several matches are returned as candidates and never auto-picked.
+    """
+    match = find_operation_candidates(client, reference)
+    candidates = [c for c in match.get("candidates") or [] if c.get("bl_type") == kind]
+    result: Dict[str, Any] = {"row": None, "candidates": candidates, "match_method": None, "error": match.get("error")}
+    if len(candidates) > 1:
+        codes = ", ".join(str(c.get("operation_code") or c.get("operation_id")) for c in candidates)
+        result["error"] = (
+            f"{kind.title()} B/L {reference} matches {len(candidates)} operations ({codes}); "
+            "choose the operation and post again. Nothing was posted for this group."
+        )
+        return result
+    if len(candidates) == 1:
+        chosen = candidates[0]
+        response = client.get(
+            f"mesco_operations({chosen['operation_id']})?$select=mesco_operationid,mesco_code,mesco_bltype,"
+            "mesco_masterblno,mesco_xollsp_TariffQuote,_mesco_origin_value"
+        )
+        if getattr(response, "status_code", None) == 200:
+            result["row"] = response.json()
+            result["match_method"] = chosen.get("match_method")
+        else:
+            result["error"] = f"Operation {chosen.get('operation_code')} could not be read ({getattr(response, 'status_code', 'n/a')})."
+    return result
 
 
 def _invoice_missing_bl_error(bl_number: Any, *, kind: str = "B/L") -> str:
@@ -417,6 +520,95 @@ def _invoice_source_key(item: Dict[str, Any]) -> Optional[str]:
     return f"Invoice line {'; '.join(parts)}." if parts else None
 
 
+_INVOICE_LINE_TOKEN_PREFIX = "[invoice-line:"
+
+# Dataverse can answer 404/412 for a record created a moment ago (the operation container) and
+# 429/5xx under load. A cost line that hits one of these is safe to send again.
+_RETRYABLE_COST_LINE_STATUSES = {404, 409, 412, 429, 500, 502, 503, 504}
+_COST_LINE_RETRY_DELAYS = (1.0, 2.0, 4.0)
+
+
+# Whether a supplier id is a Vendor (mesco_vendor). Ids never change table, so each is read once per process.
+_VENDOR_RECORD_CACHE: Dict[str, bool] = {}
+
+
+def _is_vendor_record(client: Any, record_id: str) -> bool:
+    key = str(record_id).strip().strip("{}").lower()
+    if key in _VENDOR_RECORD_CACHE:
+        return _VENDOR_RECORD_CACHE[key]
+    try:
+        status = getattr(client.get(f"mesco_vendors({key})?$select=mesco_vendorid"), "status_code", None)
+    except HTTPError as exc:
+        status = getattr(exc.response, "status_code", None)
+        if status != 404:
+            raise
+    if status in (200, 404):
+        _VENDOR_RECORD_CACHE[key] = status == 200
+    return status == 200
+
+
+def _invoice_vendor_binding(client: Any, supplier_id: str) -> Dict[str, str]:
+    """The cost line's supplier lookup for a supplier id.
+
+    Since the Vendor migration a cost line's Invoice Vendor is a Vendor (mesco_InvoiceVendor), and the vendor
+    invoice backend reads it there. The review screen sends Vendor ids. The extractor's own supplier matching
+    (Direct Cost Lines, Saco, Globelink, WE-CAN Excel) still finds Shipping Lines; those keep the legacy lookup,
+    which the backend maps to their Vendor.
+    """
+    if _is_vendor_record(client, supplier_id):
+        return {"mesco_InvoiceVendor@odata.bind": f"/mesco_vendors({supplier_id})"}
+    return {"mesco_invoicevendor_shippingline@odata.bind": f"/mesco_shippinglines({supplier_id})"}
+
+
+def _post_cost_line(client: Any, payload: Dict[str, Any]) -> Any:
+    """Create one cost line, sending it again when Dataverse answers with a transient error."""
+    response = client.post("xollsp_quotecostlines", json=payload)
+    for delay in _COST_LINE_RETRY_DELAYS:
+        if response.status_code not in _RETRYABLE_COST_LINE_STATUSES:
+            break
+        logger.warning(
+            "Cost line '%s' returned %s; retrying in %.0fs", payload.get("xollsp_name"), response.status_code, delay
+        )
+        time.sleep(delay)
+        response = client.post("xollsp_quotecostlines", json=payload)
+    return response
+
+
+def _invoice_line_token(item: Dict[str, Any]) -> Optional[str]:
+    """Durable identity of a reviewed charge, written into its cost line comments.
+
+    Reviewed charges carry source_line_id from the review screen. An invalid id
+    fails the posting instead of silently falling back to name and amount matching.
+    """
+    line_id = item.get("source_line_id")
+    if line_id in (None, ""):
+        return None
+    line_id = str(line_id)
+    if not re.fullmatch(r"[^\[\]\x00-\x1f]{1,120}", line_id):
+        raise ValueError(f"Charge identity '{line_id[:40]}' is not valid.")
+    return f"{_INVOICE_LINE_TOKEN_PREFIX}{line_id}]"
+
+
+def _with_charge_identities(reviewed: Dict[str, Any]) -> Dict[str, Any]:
+    """Give every reviewed charge the identity the review screen uses: invoice number and position.
+
+    Older review screens send none. Without one, charges that share a description (four OCEAN FREIGHT
+    lines) all match the first saved cost line and overwrite it, leaving one cost line for four charges.
+    """
+    items = reviewed.get("line_items")
+    if not isinstance(items, list):
+        return reviewed
+    reference = str(reviewed.get("vendor_invoice_number") or "").strip().upper() or "UNREFERENCED"
+    return {
+        **reviewed,
+        "line_items": [
+            item if not isinstance(item, dict) or item.get("source_line_id") not in (None, "")
+            else {**item, "source_line_id": f"{reference}#{index + 1}"}
+            for index, item in enumerate(items)
+        ],
+    }
+
+
 def _invoice_cost_values(item: Dict[str, Any]) -> Dict[str, Any]:
     """Return Dataverse-safe values while preserving each invoice line total.
 
@@ -460,6 +652,9 @@ def _invoice_cost_values(item: Dict[str, Any]) -> Dict[str, Any]:
     source_key = _invoice_source_key(item)
     if source_key:
         comment_parts.append(source_key)
+    line_token = _invoice_line_token(item)
+    if line_token:
+        comment_parts.append(line_token)
     if is_credit or precision_adjusted:
         currency = str(item.get("currency") or "").strip()
         suffix = f" {currency}" if currency else ""
@@ -474,6 +669,24 @@ def _invoice_cost_values(item: Dict[str, Any]) -> Dict[str, Any]:
         "unit_price": float(unit_price),
         "comments": " ".join(comment_parts) or None,
     }
+
+
+def _invoice_tax_comments(extracted_data: Dict[str, Any], item: Dict[str, Any]) -> List[str]:
+    """Record VAT and the invoice total beside the posted line amount."""
+    currency = str(item.get("currency") or extracted_data.get("currency") or "").strip()
+    suffix = f" {currency}" if currency else ""
+    comments: List[str] = []
+    tax_amount = item.get("tax_amount")
+    if tax_amount is None:
+        tax_amount = extracted_data.get("tax_amount")
+    if tax_amount is not None:
+        rate = str(item.get("tax_rate") or extracted_data.get("tax_rate") or "").strip()
+        rate_text = f"{rate} " if rate else ""
+        comments.append(f"VAT {rate_text}{float(tax_amount):g}{suffix}.")
+    invoice_total = extracted_data.get("total_amount")
+    if invoice_total is not None:
+        comments.append(f"Invoice total: {float(invoice_total):g}{suffix}.")
+    return comments
 
 
 def _ensure_invoice_house_cargo(
@@ -555,6 +768,29 @@ def _invoice_cost_signature(item: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _match_reviewed_cost_line(
+    rows: List[Dict[str, Any]],
+    line_token: str,
+    sig: Dict[str, Any],
+) -> Optional[str]:
+    """A reviewed charge reuses only its own cost line, never another identical charge's.
+
+    Lines posted before identities existed can be claimed once, by exact amounts.
+    Each claimed line gets the token on update, so it cannot be claimed again.
+    """
+    for row in rows:
+        if line_token in str(row.get("xollsp_comments") or ""):
+            return row.get("xollsp_quotecostlineid")
+    for row in rows:
+        if _INVOICE_LINE_TOKEN_PREFIX in str(row.get("xollsp_comments") or ""):
+            continue
+        if round(float(row.get("xollsp_quantity") or 0), 2) == round(sig["quantity"], 2) and round(
+            float(row.get("xollsp_unitamount") or 0), 3
+        ) == round(sig["unit_price"], 3):
+            return row.get("xollsp_quotecostlineid")
+    return None
+
+
 def _find_existing_invoice_cost_line(
     client: DataverseClientService,
     operation_id: str,
@@ -579,6 +815,10 @@ def _find_existing_invoice_cost_line(
     rows = client.get(query).json().get("value", [])
     if not rows:
         return None
+
+    line_token = _invoice_line_token(item)
+    if line_token:
+        return _match_reviewed_cost_line(rows, line_token, sig)
 
     source_key = _invoice_source_key(item)
     if source_key:
@@ -677,8 +917,991 @@ def _exchange_rate_for(currency_id: Optional[str], currencies: List[Dict[str, An
     return fallback
 
 
+_IDEMPOTENT_RESULTS: Dict[str, InvoiceExtractResponse] = {}
+_IDEMPOTENT_LOCKS: Dict[str, asyncio.Lock] = {}
+_IDEMPOTENT_LIMIT = 500
+_COST_LINE_CHECK_CHUNK = 50
+
+
+def _posted_cost_line_ids(results: Optional[List[Dict[str, Any]]]) -> set:
+    """Cost line ids reported by one posting: updated, created, or created with only a record URL."""
+    ids = set()
+    for result in results or []:
+        if result.get("type") == "container":
+            continue
+        from_url = re.search(r"\(([0-9a-fA-F-]{36})\)", str(result.get("entity_url") or ""))
+        line_id = result.get("xollsp_quotecostlineid") or result.get("id") or (from_url and from_url.group(1))
+        if line_id:
+            ids.add(str(line_id).lower())
+    return ids
+
+
+def _cost_lines_still_exist(response: InvoiceExtractResponse) -> bool:
+    """False when a cost line of an earlier posting was deleted in Dynamics since."""
+    from app.infrastructure.dataverse.client_service import DataverseClientService
+
+    ids = sorted(_posted_cost_line_ids(response.dataverse_results))
+    if not ids:
+        return True
+    client = DataverseClientService.get_instance()
+    for start in range(0, len(ids), _COST_LINE_CHECK_CHUNK):
+        chunk = ids[start:start + _COST_LINE_CHECK_CHUNK]
+        condition = " or ".join(f"xollsp_quotecostlineid eq {line_id}" for line_id in chunk)
+        url = f"xollsp_quotecostlines?$select=xollsp_quotecostlineid&$filter={condition}"
+        if len(client.get(url).json().get("value", [])) < len(chunk):
+            return False
+    return True
+
+
 @router.post("/extract/invoice", response_model=InvoiceExtractResponse, tags=["Invoice Extraction"])
 async def extract_invoice(
+    file: Optional[UploadFile] = File(None, description="PDF or Image invoice file"),
+    operation_id: Optional[str] = Form(None, description="Dynamics operation ID to post cost lines under"),
+    current_bl: Optional[str] = Form(None, description="Current operation BL number to match against"),
+    post_to_dataverse: bool = Form(False, description="Whether to post extracted items to Dynamics Dataverse"),
+    reviewed_json: Optional[str] = Form(
+        None,
+        description=(
+            "Extraction payload returned by an earlier dry run. When supplied, "
+            "OCR and AI are skipped and exactly this payload is posted, so the "
+            "user posts what they reviewed."
+        ),
+    ),
+    llm_provider: Optional[LlmProviderQuery] = Form(
+        LlmProviderQuery.gemini,
+        description="AI backend: Gemini API",
+    ),
+    llm_model: Optional[GeminiModelQuery] = Form(
+        None,
+        description="Gemini model id when llm_provider=gemini",
+    ),
+    idempotency_key: Optional[str] = Form(
+        None,
+        description="Client key for one reviewed posting; a retry with the same key returns the first result.",
+    ),
+):
+    args = dict(
+        file=file, operation_id=operation_id, current_bl=current_bl,
+        post_to_dataverse=post_to_dataverse, reviewed_json=reviewed_json,
+        llm_provider=llm_provider, llm_model=llm_model,
+    )
+    key = (idempotency_key or "").strip()
+    if not (post_to_dataverse and key and key != "string"):
+        return await _extract_invoice_once(**args)
+    lock = _IDEMPOTENT_LOCKS.setdefault(key, asyncio.Lock())
+    async with lock:
+        cached = _IDEMPOTENT_RESULTS.get(key)
+        if cached and _cost_lines_still_exist(cached):
+            return cached
+        response = await _extract_invoice_once(**args)
+        has_failed_dataverse_result = any(
+            result.get("success") is False
+            for result in response.dataverse_results or []
+        )
+        if response.success and not response.dataverse_error and not has_failed_dataverse_result:
+            if len(_IDEMPOTENT_RESULTS) >= _IDEMPOTENT_LIMIT:
+                _IDEMPOTENT_RESULTS.pop(next(iter(_IDEMPOTENT_RESULTS)))
+            _IDEMPOTENT_RESULTS[key] = response
+        return response
+
+
+def _prune_financial_review_jobs() -> None:
+    now = time.monotonic()
+    expired = [
+        job_id for job_id, job in _FINANCIAL_REVIEW_JOBS.items()
+        if job["status"] == "completed" and now - job["completed_at"] > _FINANCIAL_REVIEW_JOB_TTL
+    ]
+    for job_id in expired:
+        del _FINANCIAL_REVIEW_JOBS[job_id]
+
+
+def _mark_review_stage(job: Optional[Dict[str, Any]], stage: str, **details: Any) -> None:
+    """Record what a review job is doing, for the observability dashboard. No-op outside a job."""
+    if job is None:
+        return
+    job.update(stage=stage, stage_started=time.monotonic(), **details)
+    job["stages"].append({"stage": stage, "at": time.time()})
+    EVENTS.emit(
+        "info",
+        f"Invoice review job entered stage {stage}",
+        context="InvoiceReview",
+        event_type="invoice_review.job.stage",
+        jobId=job["short_id"],
+        status=stage,
+        metadata={key: value for key, value in details.items() if value is not None},
+    )
+
+
+def review_jobs_snapshot() -> Dict[str, Any]:
+    """Technical state of the review jobs in this process. No file names, users, or document contents."""
+    now = time.monotonic()
+    jobs = [
+        {
+            "id": job["short_id"],
+            "status": job["status"],
+            "stage": job.get("stage"),
+            "stages": job["stages"],
+            "ageSeconds": round(now - job["created_at"], 1),
+            "stageSeconds": round(now - job["stage_started"], 1) if job["status"] == "running" else None,
+            "durationSeconds": round(job["completed_at"] - job["created_at"], 1) if job["status"] == "completed" else None,
+            "uploadKb": job["upload_kb"],
+            "pages": job.get("pages"),
+            "documents": job.get("documents"),
+            "success": job["result"].success if job["result"] is not None else None,
+            "method": job["result"].extraction_method if job["result"] is not None else None,
+            "warnings": len(job["result"].warnings or []) if job["result"] is not None else None,
+            "error": job["result"].error if job["result"] is not None else None,
+            "diagnostics": job.get("diagnostics"),
+        }
+        for job in _FINANCIAL_REVIEW_JOBS.values()
+    ]
+    jobs.sort(key=lambda job: job["ageSeconds"])
+    return {
+        "activeLimit": _FINANCIAL_REVIEW_ACTIVE_LIMIT,
+        "cpuWorkers": _REVIEW_CPU_POOL._max_workers,
+        "resultTtlSeconds": _FINANCIAL_REVIEW_JOB_TTL,
+        "jobs": jobs,
+    }
+
+
+def _review_slots() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    slots = _FINANCIAL_REVIEW_SLOTS.get(loop)
+    if slots is None:
+        slots = _FINANCIAL_REVIEW_SLOTS[loop] = asyncio.Semaphore(settings.invoice_review_concurrency)
+    return slots
+
+
+async def _run_financial_review_job(job_id: str, file_bytes: bytes, filename: str) -> None:
+    job = _FINANCIAL_REVIEW_JOBS[job_id]
+    _REVIEW_JOB.set(job)
+    bind_job(job["short_id"])
+    upload = UploadFile(file=io.BytesIO(file_bytes), filename=filename)
+    try:
+        # Waits in the "queued" stage until a slot is free, so overlapping uploads cannot exhaust memory.
+        async with _review_slots():
+            result = await extract_invoice_documents(upload)
+    except Exception:
+        logger.exception("Financial review job failed")
+        result = FinancialDocumentsResponse(success=False, error="Document extraction failed. Please retry.")
+    finally:
+        await upload.close()
+    _mark_review_stage(job, "done")
+    job.update(status="completed", result=result, completed_at=time.monotonic())
+    outcome = "completed" if result.success else "failed"
+    EVENTS.emit(
+        "info" if result.success else "error",
+        f"Invoice review job {outcome}",
+        context="InvoiceReview",
+        event_type=f"invoice_review.job.{outcome}",
+        status=outcome,
+        durationMs=round((job["completed_at"] - job["created_at"]) * 1000),
+        error=None if result.success else {"message": result.error or "Unknown error"},
+        metadata={
+            "pages": job.get("pages"),
+            "documents": len(result.documents or []),
+            "method": result.extraction_method,
+            **{key: value for key, value in (job.get("diagnostics") or {}).items() if key != "method"},
+        },
+    )
+
+
+@router.post(
+    "/extract/invoice/documents/jobs",
+    response_model=FinancialReviewJobStart,
+    status_code=202,
+    tags=["Invoice Extraction"],
+)
+async def start_financial_review_job(file: UploadFile = File(...)) -> FinancialReviewJobStart:
+    file_bytes = await file.read()
+    if not file_bytes:
+        raise HTTPException(status_code=400, detail="The uploaded file is empty.")
+    _prune_financial_review_jobs()
+    if len(_FINANCIAL_REVIEW_JOBS) >= _FINANCIAL_REVIEW_STORED_LIMIT or sum(
+        job["status"] == "running" for job in _FINANCIAL_REVIEW_JOBS.values()
+    ) >= _FINANCIAL_REVIEW_ACTIVE_LIMIT:
+        raise HTTPException(status_code=503, detail="Document review is busy. Please retry shortly.")
+    job_id = uuid4().hex
+    created_at = time.monotonic()
+    _FINANCIAL_REVIEW_JOBS[job_id] = {
+        "status": "running",
+        "result": None,
+        "created_at": created_at,
+        "stage": "queued",
+        "stage_started": created_at,
+        "stages": [{"stage": "queued", "at": time.time()}],
+        # The full id lets its holder read the result, so only this prefix is shown or logged.
+        "short_id": job_id[:8],
+        "upload_kb": round(len(file_bytes) / 1024),
+    }
+    EVENTS.emit(
+        "info",
+        "Invoice review job started",
+        context="InvoiceReview",
+        event_type="invoice_review.job.started",
+        jobId=job_id[:8],
+        status="queued",
+        metadata={"uploadKb": round(len(file_bytes) / 1024)},
+    )
+    task = asyncio.create_task(_run_financial_review_job(job_id, file_bytes, file.filename or "upload.pdf"))
+    _FINANCIAL_REVIEW_TASKS.add(task)
+    task.add_done_callback(_FINANCIAL_REVIEW_TASKS.discard)
+    return FinancialReviewJobStart(job_id=job_id)
+
+
+@router.get(
+    "/extract/invoice/documents/jobs/{job_id}",
+    response_model=FinancialReviewJobStatus,
+    response_model_exclude_none=True,
+    tags=["Invoice Extraction"],
+)
+async def get_financial_review_job(job_id: str) -> FinancialReviewJobStatus:
+    _prune_financial_review_jobs()
+    job = _FINANCIAL_REVIEW_JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="This document review is no longer available. Upload the file again.")
+    return FinancialReviewJobStatus(status=job["status"], result=job["result"])
+
+
+@router.post(
+    "/extract/invoice/documents",
+    response_model=FinancialDocumentsResponse,
+    tags=["Invoice Extraction"],
+)
+async def extract_invoice_documents(
+    file: UploadFile = File(..., description="PDF that may contain several invoices or claims"),
+):
+    """Dry run only: split the upload into documents and propose operation matches."""
+    with track_extraction() as diagnostics:
+        response = await _review_documents(file)
+    diagnostics.method = response.extraction_method
+    _report_review_diagnostics(diagnostics.snapshot())
+    return response
+
+
+def _report_review_diagnostics(snapshot: Dict[str, Any]) -> None:
+    progress_logger.info("Invoice review diagnostics: %s", snapshot)
+    job = _REVIEW_JOB.get()
+    if job is not None:
+        job["diagnostics"] = snapshot
+
+
+async def _review_documents(file: UploadFile) -> FinancialDocumentsResponse:
+    request_started = time.perf_counter()
+    # Dynamics reference data does not depend on the upload, so it loads while OCR and AI run.
+    references_task = asyncio.create_task(_load_review_references())
+    prefetched_pages: Dict[int, "Future[Dict[str, Any]]"] = {}
+    try:
+        file_bytes = await file.read()
+        filename = file.filename or "upload.pdf"
+        progress_logger.info("Invoice review received upload: bytes=%d", len(file_bytes))
+        job = _REVIEW_JOB.get()
+        _mark_review_stage(job, "waiting_for_cpu")
+
+        def read_text_layer() -> Dict[str, Any]:
+            _mark_review_stage(job, "reading_text")
+            return extract_document_text_layer(file_bytes, filename)
+
+        def read_with_ocr() -> Dict[str, Any]:
+            _mark_review_stage(job, "ocr")
+            return extract_document_text_professionally(file_bytes, filename, ocr_dpi=INVOICE_REVIEW_OCR_DPI)
+
+        # Gemini reads each scanned page from the page image alone, so it starts while the text layer is read.
+        prefetched_pages = _prefetch_scanned_page_reads(file_bytes, filename)
+        extracted = await _in_review_cpu_pool(read_text_layer)
+        page_count = extracted.get("page_count") or (extracted.get("quality") or {}).get("page_count")
+        _mark_review_stage(job, "ai", pages=page_count)
+        progress_logger.info("Invoice review text layer read: method=%s pages=%s", extracted.get("method"), page_count)
+        raw_text = ""
+        warnings: List[str] = []
+        documents: List[Dict[str, Any]] = []
+        method = "deterministic"
+        split_by_gemini = False
+        if extracted.get("method") == "no_text_layer" and prefetched_pages:
+            documents, ocr_reason = await run_in_threadpool(_documents_from_page_reads, prefetched_pages, file_bytes, filename)
+            method = "ai"
+            split_by_gemini = bool(documents)
+            if split_by_gemini:
+                # Gemini found the boundaries. The VAT number, B/L and container still come from the printed text:
+                # measured on the SACO scan, Gemini alone read another VAT number and B/L.
+                note_ocr_reason("scanned_fields_need_printed_text")
+                extracted = await _in_review_cpu_pool(read_with_ocr)
+                raw_text = extracted.get("text", "") or ""
+                rotated = set(((extracted.get("quality") or {}).get("ocr_summary") or {}).get("rotated_pages") or [])
+                documents = await run_in_threadpool(_with_printed_scan_fields, documents, raw_text, file_bytes, rotated)
+                method = "ocr+ai" if raw_text.strip() else "ai"
+        else:
+            ocr_reason = _TEXT_LAYER_OCR_REASONS.get(extracted.get("method"))
+            if ocr_reason is None:
+                # OCR of a page that has a text layer reads the same print: when the text finds no boundary,
+                # neither did OCR in any measured sample, so Gemini reads the whole document below instead.
+                raw_text = extracted.get("text", "") or ""
+                documents = extract_financial_documents(raw_text)
+        if not documents and ocr_reason:
+            note_ocr_reason(ocr_reason)
+            ocr_started = time.perf_counter()
+            progress_logger.info("Invoice review OCR fallback started: reason=%s", ocr_reason)
+            extracted = await _in_review_cpu_pool(read_with_ocr)
+            _mark_review_stage(job, "ai", pages=page_count)
+            progress_logger.info("Invoice review OCR fallback finished: method=%s seconds=%.1f", extracted.get("method"), time.perf_counter() - ocr_started)
+            raw_text = extracted.get("text", "") or ""
+            documents = extract_financial_documents(raw_text)
+            method = "deterministic"
+        progress_logger.info("Invoice review segmentation finished: documents=%d method=%s", len(documents), method)
+        if not documents:
+            from app.infrastructure.ai.ai_extractor import extract_invoice_with_llm, normalize_invoice_result
+
+            progress_logger.info("Invoice review AI boundary fallback started")
+            ai_started = time.perf_counter()
+            printed_text = raw_text
+            if not raw_text.strip():
+                raw_text = PDF_WITHOUT_TEXT_PLACEHOLDER
+            result = await run_in_threadpool(
+                extract_invoice_with_llm,
+                raw_text,
+                file_bytes=file_bytes,
+                filename=filename,
+            )
+            result = await run_in_threadpool(
+                normalize_invoice_result,
+                result,
+                raw_text,
+                filename=filename,
+                file_bytes=file_bytes,
+            )
+            documents = [document_from_invoice_result(result, extracted.get("page_count"))]
+            # The AI reading is checked against the text actually printed, never against the placeholder above.
+            documents[0][EVIDENCE_KEY] = boundary_evidence(printed_text)
+            method = "ai"
+            warnings.append("Document boundaries were not detected; the AI result is shown as one document.")
+            progress_logger.info("Invoice review AI boundary fallback finished: seconds=%.1f", time.perf_counter() - ai_started)
+        elif not split_by_gemini and filename.lower().endswith(".pdf"):
+            progress_logger.info("Invoice review per-document AI enrichment started: documents=%d", len(documents))
+            ai_started = time.perf_counter()
+            method = await run_in_threadpool(
+                _enrich_financial_documents,
+                documents,
+                file_bytes,
+                filename,
+                extraction_method=extracted.get("method") or "",
+                rotated_pages=set(((extracted.get("quality") or {}).get("ocr_summary") or {}).get("rotated_pages") or []),
+                prefetched_pages=prefetched_pages,
+            )
+            progress_logger.info("Invoice review per-document AI enrichment finished: method=%s seconds=%.1f", method, time.perf_counter() - ai_started)
+
+        for document in documents:
+            merge_repeated_charges(document)
+            finalize_shipment_references(document)
+            ensure_warning_lists(document)
+            fill_missing_payable_currency(document)
+            printed_currency = _printed_amount_words_currency(raw_text, document.get("source_pages") or [])
+            if printed_currency:
+                document["payable_currency"] = printed_currency
+                document["currency_source"] = "printed amount in words"
+        if split_by_gemini:
+            _flag_repeated_vendor_totals(documents)
+
+        _mark_review_stage(job, "dynamics", documents=len(documents))
+        client, references, reference_errors, reference_warning = await references_task
+        if reference_warning:
+            warnings.append(reference_warning)
+
+        operation_matches = await _match_review_operations(client, documents)
+        for document in documents:
+            payload = to_invoice_payload(document)
+            document["invoice_payload"] = payload
+            document["operation_match"] = copy.deepcopy(operation_matches[_operation_match_key(document)])
+            if client:
+                document["dynamics_mapping"] = build_single_invoice_lookup_plan(payload, references, reference_errors)
+
+        progress_logger.info("Invoice review finished: documents=%d unique_references=%d seconds=%.1f", len(documents), len(operation_matches), time.perf_counter() - request_started)
+        return FinancialDocumentsResponse(
+            success=True,
+            filename=filename,
+            page_count=extracted.get("page_count") or (extracted.get("quality") or {}).get("page_count"),
+            extraction_method=method,
+            documents=documents,
+            warnings=warnings,
+        )
+    except Exception as exc:
+        references_task.cancel()
+        logger.exception("Invoice review failed after %.1fs", time.perf_counter() - request_started)
+        return FinancialDocumentsResponse(success=False, error=str(exc))
+    finally:
+        # Pages that belong to a multi-page document were read again together; drop any read not yet started.
+        for future in prefetched_pages.values():
+            future.cancel()
+
+
+# Why a text layer alone cannot give the document boundaries; a method not listed needs no OCR.
+_TEXT_LAYER_OCR_REASONS = {
+    "native_partial": "pages_without_text_layer",
+    "no_text_layer": "no_text_layer",
+}
+
+
+def _invoice_text(file_bytes: bytes, filename: str, ocr_dpi: Optional[int] = None) -> Dict[str, Any]:
+    """The PDF's text layer, with OCR only for a PDF that has scanned pages.
+
+    Their printed text is evidence Gemini and the deterministic repairs measurably need: without it Gemini misread the
+    container number of the SACO scan. An OCR failure leaves the text layer; Gemini still reads the PDF.
+    """
+    extracted = extract_document_text_layer(file_bytes, filename)
+    reason = _TEXT_LAYER_OCR_REASONS.get(extracted.get("method"))
+    if reason is None:
+        return extracted
+    note_ocr_reason(reason)
+    return extract_document_text_professionally(file_bytes, filename, ocr_dpi=ocr_dpi)
+
+
+def _in_review_cpu_pool(read: Callable[[], Dict[str, Any]]) -> "asyncio.Future[Dict[str, Any]]":
+    return asyncio.get_running_loop().run_in_executor(_REVIEW_CPU_POOL, contextvars.copy_context().run, read)
+
+
+def _documents_from_page_reads(
+    page_reads: Dict[int, "Future[Dict[str, Any]]"],
+    file_bytes: bytes,
+    filename: str,
+) -> tuple[List[Dict[str, Any]], Optional[str]]:
+    """Gemini-first split of a scanned PDF: each run of pages printing one reference is one document.
+
+    Returns the documents, or none and the reason OCR must find the boundaries instead. The page reads stay
+    in page_reads, so the OCR path reuses them rather than calling Gemini again.
+    """
+    try:
+        reads = {page: future.result() for page, future in sorted(page_reads.items())}
+    except Exception as exc:  # any Gemini failure: OCR finds the boundaries; the reads that failed are retried there
+        logger.warning("Invoice review page read failed; using OCR boundaries: %s", type(exc).__name__)
+        return [], "gemini_page_read_failed"
+    page_groups = _pages_by_printed_reference(reads)
+    if page_groups is None:
+        return [], "document_boundaries_ambiguous"
+    documents = []
+    for pages in page_groups:
+        try:
+            document = _document_from_page_group(reads, pages, file_bytes, filename)
+        except Exception as exc:  # same as above: the OCR path reads this document again
+            logger.warning("Invoice review document read failed; using OCR boundaries: %s", type(exc).__name__)
+            return [], "gemini_document_read_failed"
+        if _gemini_document_incomplete(document):
+            return [], "required_fields_missing"
+        documents.append(document)
+    return documents, None
+
+
+def _with_printed_scan_fields(
+    documents: List[Dict[str, Any]],
+    ocr_text: str,
+    file_bytes: bytes,
+    rotated_pages: set[int],
+) -> List[Dict[str, Any]]:
+    """Gemini documents of a scan, with the stable fields the printed text gives, as the OCR path merges them.
+
+    Each document's own pages are read with the deterministic rules; their VAT number, B/L and container win over
+    Gemini's, and Gemini's amounts and charges win over theirs (_merge_financial_ai_result). Without OCR text, or when
+    the pages read as several documents, the Gemini document stays and the reviewer is told what to check.
+    """
+    page_texts = dict(_ocr_page_texts(ocr_text))
+    merged_documents = []
+    for ai_document in documents:
+        pages = ai_document["source_pages"]
+        if not page_texts:
+            ai_document["warnings"].append(
+                "OCR was unavailable: the VAT number, B/L and container were read by AI only; check them before posting."
+            )
+            document = ai_document
+        else:
+            printed = extract_financial_documents("\n\n".join(f"--- PAGE {page} ---\n{page_texts.get(page, '')}" for page in pages))
+            if len(printed) == 1:
+                document = printed[0]
+                _merge_financial_ai_result(document, ai_document)
+                document["source_pages"] = pages
+            else:
+                document = ai_document
+                if printed:
+                    document["warnings"].append("The printed text of these pages reads as several documents; check the split before posting.")
+        if _has_arabic_charge_label(document):
+            _relabel_single_financial_document(document, file_bytes, rotated_pages)
+        merged_documents.append(document)
+    return merged_documents
+
+
+def _flag_repeated_vendor_totals(documents: List[Dict[str, Any]]) -> None:
+    """Pages from one vendor with one total are often an invoice and its receipt (measured: a binder held both).
+
+    Both stay, as separate printed documents; the later one tells the reviewer to post only one of them.
+    """
+    first_pages: Dict[tuple, List[int]] = {}
+    for document in documents:
+        vat = re.sub(r"\D", "", str(document.get("vendor_vat_number") or ""))
+        total = to_decimal(document.get("payable_amount"))
+        if not vat or total is None:
+            continue
+        key = (vat, total, str(document.get("payable_currency") or "").upper())
+        if key not in first_pages:
+            first_pages[key] = document["source_pages"]
+            continue
+        pages = ", ".join(str(page) for page in first_pages[key])
+        document["warnings"].append(
+            f"Same vendor VAT number and total as the document on page {pages}: it may be a receipt or copy of the same "
+            "invoice. Post only one of them."
+        )
+        document["requires_review"] = True
+
+
+def _ocr_page_texts(ocr_text: str) -> List[tuple[int, str]]:
+    parts = re.split(r"--- PAGE (\d+) ---\n", ocr_text)
+    return [(int(parts[index]), parts[index + 1]) for index in range(1, len(parts) - 1, 2)]
+
+
+def _pages_by_printed_reference(reads: Dict[int, Dict[str, Any]]) -> Optional[List[List[int]]]:
+    """Consecutive pages printing the same reference form one document. A page without a reference, or a reference
+    that returns after another one, makes the split uncertain: None, so that OCR decides."""
+    groups: List[tuple[str, List[int]]] = []
+    seen: set[str] = set()
+    for page, read in reads.items():
+        # "INV-7" and "INV 7" are one reference read twice; only letters and digits are compared.
+        reference = re.sub(r"[^0-9A-Z]", "", str(read.get("vendor_invoice_number") or "").upper())
+        if not reference:
+            return None
+        if groups and reference == groups[-1][0]:
+            groups[-1][1].append(page)
+            continue
+        if reference in seen:
+            return None
+        seen.add(reference)
+        groups.append((reference, [page]))
+    return [pages for _reference, pages in groups]
+
+
+def _document_from_page_group(
+    reads: Dict[int, Dict[str, Any]],
+    pages: List[int],
+    file_bytes: bytes,
+    filename: str,
+) -> Dict[str, Any]:
+    from app.infrastructure.ai.ai_extractor import normalize_invoice_result
+
+    # A multi-page document is read again as a whole, as the OCR path does.
+    read = copy.deepcopy(reads[pages[0]]) if len(pages) == 1 else _read_scanned_pages(file_bytes, pages, filename)
+    page_bytes = _pdf_page_subset(file_bytes, pages)
+    result = normalize_invoice_result(read, _SCANNED_INVOICE_PROMPT, filename=filename, file_bytes=page_bytes)
+    document = document_from_invoice_result(result, len(pages))
+    document["source_pages"] = pages
+    return document
+
+
+def _gemini_document_incomplete(document: Dict[str, Any]) -> bool:
+    """A Gemini-only document needs OCR evidence when it lacks what the reviewer posts or its totals disagree."""
+    charges = document.get("charges") or []
+    amounts = [to_decimal(charge.get("original_amount")) for charge in charges]
+    payable = to_decimal(document.get("payable_amount"))
+    has_currency = bool(document.get("ai_currency")) or all(charge.get("original_currency") for charge in charges)
+    if not document.get("document_reference") or payable is None or not amounts or None in amounts or not has_currency:
+        return True
+    subtotal = to_decimal(document.get("subtotal"))
+    tax = to_decimal(document.get("tax_amount"))
+    if subtotal is not None and tax is not None and abs(subtotal + tax - payable) > Decimal("0.01"):
+        return True
+    line_total = sum(amounts, Decimal("0"))
+    return all(abs(line_total - total) > Decimal("0.01") for total in (subtotal, payable) if total is not None)
+
+
+def _prefetch_scanned_page_reads(file_bytes: bytes, filename: str) -> Dict[int, "Future[Dict[str, Any]]"]:
+    """Start one Gemini read per page of a scanned PDF; pages of a multi-page document are read again together."""
+    import fitz
+
+    if not filename.lower().endswith(".pdf"):
+        return {}
+    try:
+        pdf = fitz.open(stream=file_bytes, filetype="pdf")
+    except Exception:
+        return {}
+    try:
+        if len(pdf) > _PREFETCH_PAGE_LIMIT or any(page.get_text().strip() for page in pdf):
+            return {}
+        page_count = len(pdf)
+    finally:
+        pdf.close()
+    return {
+        page_number: submit_in_context(_REVIEW_AI_POOL, _read_scanned_pages, file_bytes, [page_number], filename)
+        for page_number in range(1, page_count + 1)
+    }
+
+
+def _read_scanned_pages(file_bytes: bytes, page_numbers: List[int], filename: str) -> Dict[str, Any]:
+    from app.infrastructure.ai.ai_extractor import extract_invoice_with_llm
+
+    page_bytes = _pdf_page_subset(file_bytes, page_numbers)
+    started = time.perf_counter()
+    progress_logger.info("Invoice review Gemini extraction started: pages=%s", page_numbers)
+    result = extract_invoice_with_llm(
+        _SCANNED_INVOICE_PROMPT, file_bytes=page_bytes, filename=filename, thinking_budget=INVOICE_REVIEW_THINKING_BUDGET
+    )
+    progress_logger.info("Invoice review Gemini extraction finished: pages=%s seconds=%.1f", page_numbers, time.perf_counter() - started)
+    return result
+
+
+async def _load_review_references() -> _ReviewReferences:
+    started = time.perf_counter()
+    progress_logger.info("Invoice review Dynamics reference lookup started")
+    try:
+        client = await run_in_threadpool(DataverseClientService.get_instance)
+        references, errors = await run_in_threadpool(fetch_single_invoice_reference_data, client)
+    except Exception as client_exc:
+        logger.warning("Dataverse client is unavailable for document review: %s", client_exc)
+        return _ReviewReferences(None, {}, [], f"Dynamics lookups unavailable: {type(client_exc).__name__}")
+    progress_logger.info("Invoice review Dynamics reference lookup finished: errors=%d seconds=%.1f", len(errors), time.perf_counter() - started)
+    return _ReviewReferences(client, references, errors, None)
+
+
+def _operation_match_key(document: Dict[str, Any]) -> tuple[str, str]:
+    return (
+        str(document.get("bill_of_lading") or "").strip().upper(),
+        str(document.get("container_number") or "").strip().upper(),
+    )
+
+
+async def _match_review_operations(
+    client: Any,
+    documents: List[Dict[str, Any]],
+) -> Dict[tuple[str, str], Dict[str, Any]]:
+    """Search each unique B/L and container once, several at a time."""
+    first_document_by_key: Dict[tuple[str, str], Dict[str, Any]] = {}
+    for document in documents:
+        first_document_by_key.setdefault(_operation_match_key(document), document)
+    gate = asyncio.Semaphore(_OPERATION_MATCH_WIDTH)
+
+    async def match(document: Dict[str, Any]) -> Dict[str, Any]:
+        async with gate:
+            return await _match_review_operation(client, document)
+
+    matches = await asyncio.gather(*(match(document) for document in first_document_by_key.values()))
+    return dict(zip(first_document_by_key, matches))
+
+
+async def _match_review_operation(client: Any, document: Dict[str, Any]) -> Dict[str, Any]:
+    bill_of_lading = document.get("bill_of_lading")
+    started = time.perf_counter()
+    progress_logger.info("Invoice review operation match started")
+    try:
+        match = await run_in_threadpool(
+            find_operation_candidates,
+            client,
+            bill_of_lading,
+            container_number=document.get("container_number"),
+        )
+    except Exception as match_exc:
+        logger.warning("Operation match failed: %s", match_exc)
+        match = {
+            "extracted_reference": bill_of_lading,
+            "status": "error",
+            "selected_operation_id": None,
+            "candidates": [],
+            "error": "Operation search failed.",
+        }
+    progress_logger.info("Invoice review operation match finished: status=%s seconds=%.1f", match.get("status"), time.perf_counter() - started)
+    return match
+
+
+def _printed_amount_words_currency(raw_text: str, source_pages: List[int]) -> Optional[str]:
+    currencies: set[str] = set()
+    sections = re.split(r"(?m)^--- PAGE (\d+) ---\s*$", raw_text)
+    for index in range(1, len(sections), 2):
+        if int(sections[index]) not in source_pages:
+            continue
+        for line in sections[index + 1].splitlines():
+            # "LE" / "L.E" is the printed abbreviation of the Egyptian pound; capitals only, so "le" in a word cannot match.
+            match = re.search(
+                r"\b(?:only|amount\s+in\s+words?)\b.{0,160}\b(euros?|dollars?|egyptian\s+pounds?|(?-i:L\.?E))\b",
+                line,
+                flags=re.IGNORECASE,
+            )
+            if match:
+                word = match.group(1).lower()
+                currencies.add("EUR" if word.startswith("euro") else "USD" if word.startswith("dollar") else "EGP")
+    return next(iter(currencies)) if len(currencies) == 1 else None
+
+
+def _financial_document_needs_ai(document: Dict[str, Any]) -> bool:
+    charges = document.get("charges") or []
+    line_amounts = [to_decimal(charge.get("payable_currency_amount")) for charge in charges]
+    line_total = sum(line_amounts, Decimal("0")) if all(amount is not None for amount in line_amounts) else None
+    subtotal = to_decimal(document.get("subtotal"))
+    tax = to_decimal(document.get("tax_amount"))
+    payable = to_decimal(document.get("payable_amount"))
+    return (
+        not document.get("vendor_vat_number")
+        or not charges
+        or not document.get("payable_currency")
+        or subtotal is None
+        or tax is None
+        or payable is None
+        or line_total is None
+        or abs(line_total - subtotal) > Decimal("0.01")
+        or abs(subtotal + tax - payable) > Decimal("0.01")
+    )
+
+
+def _enrich_financial_documents(
+    documents: List[Dict[str, Any]],
+    file_bytes: bytes,
+    filename: str,
+    extraction_method: str,
+    rotated_pages: Optional[set[int]] = None,
+    prefetched_pages: Optional[Dict[int, "Future[Dict[str, Any]]"]] = None,
+) -> str:
+    method = "deterministic"
+    scan_only = extraction_method == "ocr"
+    documents_to_enrich = [
+        document
+        for document in documents
+        if scan_only or _financial_document_needs_ai(document)
+    ]
+    # A text layer stores Arabic in visual order, so its numbers are right but its labels are reversed.
+    documents_to_relabel = [
+        document
+        for document in documents
+        if document not in documents_to_enrich and _has_arabic_charge_label(document)
+    ]
+    workers = len(documents_to_enrich) + len(documents_to_relabel)
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, INVOICE_REVIEW_AI_WORKERS))) as executor:
+        futures = [
+            submit_in_context(
+                executor,
+                _enrich_single_financial_document,
+                document,
+                file_bytes,
+                filename,
+                rotated_pages or set(),
+                prefetched_pages or {},
+            )
+            for document in documents_to_enrich
+        ] + [
+            submit_in_context(executor, _relabel_single_financial_document, document, file_bytes, rotated_pages or set())
+            for document in documents_to_relabel
+        ]
+        if any(future.result() for future in as_completed(futures)):
+            method = "ocr+ai" if scan_only else "deterministic+ai"
+    return method
+
+
+def _has_arabic_charge_label(document: Dict[str, Any]) -> bool:
+    return any(re.search(r"[؀-ۿ]", charge.get("description") or "") for charge in document.get("charges") or [])
+
+
+def _relabel_single_financial_document(document: Dict[str, Any], file_bytes: bytes, rotated_pages: set[int]) -> bool:
+    try:
+        _read_arabic_charge_labels(document, file_bytes, rotated_pages)
+        return True
+    except Exception as ai_exc:
+        logger.warning("Arabic charge labels could not be read for source pages %s: %s", document["source_pages"], ai_exc)
+        document["warnings"].append("Arabic charge descriptions could not be read from the page image; check them before posting.")
+        return False
+
+
+def _enrich_single_financial_document(
+    document: Dict[str, Any],
+    file_bytes: bytes,
+    filename: str,
+    rotated_pages: set[int],
+    prefetched_pages: Dict[int, "Future[Dict[str, Any]]"],
+) -> bool:
+    try:
+        _enrich_scanned_document(document, file_bytes, filename, rotated_pages, prefetched_pages)
+        return True
+    except Exception as ai_exc:
+        logger.warning("AI enrichment failed for source pages %s: %s", document["source_pages"], ai_exc)
+        document["warnings"].append("Some scanned fields need manual review because AI enrichment was unavailable.")
+        return False
+
+
+def _enrich_scanned_document(
+    document: Dict[str, Any],
+    file_bytes: bytes,
+    filename: str,
+    rotated_pages: set[int],
+    prefetched_pages: Dict[int, "Future[Dict[str, Any]]"],
+) -> None:
+    from app.infrastructure.ai.ai_extractor import normalize_invoice_result
+
+    source_pages = document["source_pages"]
+    page_bytes = _pdf_page_subset(file_bytes, source_pages)
+    prefetched = prefetched_pages.get(source_pages[0]) if len(source_pages) == 1 else None
+    ai_result = prefetched.result() if prefetched else _read_scanned_pages(file_bytes, source_pages, filename)
+    ai_result = normalize_invoice_result(ai_result, _SCANNED_INVOICE_PROMPT, filename=filename, file_bytes=page_bytes)
+    ai_document = document_from_invoice_result(ai_result, len(document["source_pages"]))
+    _merge_financial_ai_result(document, ai_document)
+    if _has_arabic_charge_label(document):
+        _read_arabic_charge_labels(document, file_bytes, rotated_pages)
+
+
+def _read_arabic_charge_labels(document: Dict[str, Any], file_bytes: bytes, rotated_pages: set[int]) -> None:
+    page_bytes = _pdf_page_subset(file_bytes, document["source_pages"])
+    progress_logger.info("Invoice review Arabic charge labels started: pages=%s", document["source_pages"])
+    labels_started = time.perf_counter()
+    _enrich_arabic_charge_labels(document, page_bytes, document["source_pages"][0] in rotated_pages)
+    progress_logger.info("Invoice review Arabic charge labels finished: pages=%s seconds=%.1f", document["source_pages"], time.perf_counter() - labels_started)
+
+
+def _enrich_arabic_charge_labels(document: Dict[str, Any], page_bytes: bytes, rotated: bool) -> None:
+    from app.infrastructure.ai.ai_extractor import extract_invoice_with_llm
+
+    image_bytes = _REVIEW_CPU_POOL.submit(_invoice_table_image, page_bytes, rotated).result()
+    prompt_text = "Transcribe every charge description in this enlarged invoice table exactly in Arabic and translate it literally into English. Return the printed amount and currency for each row. Do not infer charges from context."
+    result = extract_invoice_with_llm(
+        prompt_text,
+        file_bytes=image_bytes,
+        filename="invoice-charge-table.png",
+        thinking_budget=INVOICE_REVIEW_THINKING_BUDGET,
+    )
+    for item in result.get("line_items") or []:
+        amount = to_decimal(item.get("total_amount"))
+        description = item.get("service_description")
+        matching = [charge for charge in document["charges"] if to_decimal(charge.get("original_amount")) == amount]
+        if description and amount is not None and len(matching) == 1:
+            matching[0]["description"] = description
+
+
+def _invoice_table_image(page_bytes: bytes, rotated: bool) -> bytes:
+    from io import BytesIO
+
+    table = _crop_invoice_table(_render_upright_invoice_page(page_bytes, rotated))
+    output = BytesIO()
+    table.save(output, format="PNG")
+    return output.getvalue()
+
+
+def _render_upright_invoice_page(page_bytes: bytes, rotated: bool) -> Image.Image:
+    """Render the page upright, reusing the orientation the OCR pass already chose for it."""
+    import fitz
+
+    pdf = fitz.open(stream=page_bytes, filetype="pdf")
+    try:
+        pixmap = pdf[0].get_pixmap(matrix=fitz.Matrix(3, 3), alpha=False)
+        image = Image.frombytes("RGB", [pixmap.width, pixmap.height], pixmap.samples)
+    finally:
+        pdf.close()
+    return image.rotate(180, expand=True) if rotated else image
+
+
+def _crop_invoice_table(image: Image.Image) -> Image.Image:
+    width, height = image.size
+    table = image.crop((int(width * 0.08), int(height * 0.25), int(width * 0.93), int(height * 0.76)))
+    return table.resize((table.width * 2, table.height * 2))
+
+
+def _pdf_page_subset(file_bytes: bytes, page_numbers: List[int]) -> bytes:
+    import fitz
+
+    source = fitz.open(stream=file_bytes, filetype="pdf")
+    selected = fitz.open()
+    try:
+        for page_number in page_numbers:
+            selected.insert_pdf(source, from_page=page_number - 1, to_page=page_number - 1)
+        return selected.tobytes()
+    finally:
+        selected.close()
+        source.close()
+
+
+def _reviewed_pdf_pages(file_bytes: bytes, reviewed_data: Dict[str, Any]) -> List[int]:
+    import fitz
+
+    source_pages = reviewed_data.get("source_pages")
+    if not isinstance(source_pages, list) or not source_pages:
+        return []
+    if any(type(page) is not int or page < 1 for page in source_pages):
+        return []
+    page_numbers = list(dict.fromkeys(source_pages))
+    source = fitz.open(stream=file_bytes, filetype="pdf")
+    try:
+        return page_numbers if all(page <= len(source) for page in page_numbers) else []
+    finally:
+        source.close()
+
+
+def _operation_route_ends(client: Any, operation: Dict[str, Any]) -> tuple[Optional[str], Optional[str]]:
+    """Origin and destination of an operation, taking a missing end from its master operation."""
+    origin_id = operation.get("_mesco_origin_value")
+    destination_id = operation.get("_mesco_destination_value")
+    parent_id = operation.get("_mesco_operation_value")
+    if (origin_id and destination_id) or not parent_id:
+        return origin_id, destination_id
+    response = client.get(
+        f"mesco_operations({parent_id})?$select=_mesco_origin_value,_mesco_destination_value"
+    )
+    if response.status_code != 200:
+        return origin_id, destination_id
+    parent = response.json()
+    return origin_id or parent.get("_mesco_origin_value"), destination_id or parent.get("_mesco_destination_value")
+
+
+def _sea_freight_route_bindings(
+    service_id: str,
+    services: List[Dict[str, Any]],
+    origin_id: Optional[str],
+    destination_id: Optional[str],
+    operation_label: str = "the selected operation",
+) -> Dict[str, str]:
+    service_name = next(
+        (str(service.get("xollsp_name") or "") for service in services
+         if str(service.get("xollsp_servicedefinitionid") or "") == service_id),
+        "",
+    )
+    if service_name.strip().casefold() != "sea freight":
+        return {}
+    if not origin_id:
+        raise ValueError(f"Sea Freight cost lines require an Origin on {operation_label}, and its master operation has none.")
+    if not destination_id:
+        raise ValueError(
+            f"Sea Freight cost lines require a Destination on {operation_label}, and its master operation has none. "
+            "Set the destination on the operation, then create this invoice again."
+        )
+    return {
+        "xollsp_From@odata.bind": f"/xollsp_addresses({origin_id})",
+        "xollsp_To@odata.bind": f"/xollsp_addresses({destination_id})",
+    }
+
+
+def _replace_container_read_as_bill_of_lading(document: Dict[str, Any], ai_document: Dict[str, Any]) -> None:
+    """A B/L that reads as the container (a lookalike, a truncation or a repeat) is replaced by an independently
+    supported reading or left empty. The AI's B/L is only used when it is not a container read itself."""
+    reject_container_bill_of_lading(document, fallback=ai_document.get("bill_of_lading"))
+
+
+def _merge_financial_ai_result(document: Dict[str, Any], ai_document: Dict[str, Any]) -> None:
+    stable_fields = ("document_reference", "vendor_name", "vendor_vat_number", "invoice_date", "bill_of_lading", "container_number")
+    for field in stable_fields:
+        if not document.get(field):
+            document[field] = ai_document.get(field)
+    for field in ("payable_amount", "payable_currency", "subtotal", "tax_amount", "charges"):
+        if ai_document.get(field) is not None:
+            document[field] = ai_document[field]
+    if document.get("document_type") == "vendor_invoice":
+        document["document_type_label"] = "Invoice"
+    _replace_container_read_as_bill_of_lading(document, ai_document)
+    document["source_pages"] = document.get("source_pages") or ai_document.get("source_pages", [])
+    document["calculated_total"] = str(round(float(document.get("subtotal") or 0) + float(document.get("tax_amount") or 0), 2))
+    warnings = list(dict.fromkeys((document.get("warnings") or []) + (ai_document.get("warnings") or [])))
+    document["warnings"] = warnings
+
+
+def _with_extraction_diagnostics(route: str):
+    """Logs method, OCR use and reason, Gemini requests and duration of each call; no document data."""
+    def decorate(handler):
+        @functools.wraps(handler)
+        async def tracked(*args, **kwargs):
+            with track_extraction() as diagnostics:
+                response = await handler(*args, **kwargs)
+            progress_logger.info("%s diagnostics: %s", route, diagnostics.snapshot())
+            return response
+        return tracked
+    return decorate
+
+
+@_with_extraction_diagnostics("Invoice extraction")
+async def _extract_invoice_once(
     file: Optional[UploadFile] = File(None, description="PDF or Image invoice file"),
     operation_id: Optional[str] = Form(None, description="Dynamics operation ID to post cost lines under"),
     current_bl: Optional[str] = Form(None, description="Current operation BL number to match against"),
@@ -714,27 +1937,33 @@ async def extract_invoice(
         if file:
             file_bytes = await file.read()
             filename = file.filename
-
-            # Always read the source document. Browser/third-party JSON still
-            # needs deterministic label validation (Ref vs Invoice, Client vs
-            # Consignee) and operation-scoped table filtering.
-            extracted = extract_document_text_professionally(file_bytes, filename)
-            raw_text = extracted.get("text", "")
-            if not raw_text.strip():
-                if str(filename or "").lower().endswith(".pdf"):
-                    raw_text = "[PDF text layer unavailable; inspect the attached PDF directly.]"
-                else:
-                    return InvoiceExtractResponse(success=False, error="No text extracted from file.")
         else:
             return InvoiceExtractResponse(success=False, error="No invoice file provided.")
-        
+
         try:
             reviewed_data = _parse_reviewed_payload(reviewed_json)
         except ValueError as reviewed_exc:
             return InvoiceExtractResponse(success=False, error=str(reviewed_exc))
 
+        raw_text = ""
+        if reviewed_data is None:
+            extracted = _invoice_text(file_bytes, filename)
+            note_extraction_method(extracted.get("method"))
+            raw_text = extracted.get("text", "")
+            if not raw_text.strip():
+                if str(filename or "").lower().endswith(".pdf"):
+                    raw_text = PDF_WITHOUT_TEXT_PLACEHOLDER
+                else:
+                    return InvoiceExtractResponse(success=False, error="No text extracted from file.")
+        elif str(filename or "").lower().endswith(".pdf"):
+            review_pages = _reviewed_pdf_pages(file_bytes, reviewed_data)
+            reviewed_bytes = _pdf_page_subset(file_bytes, review_pages) if review_pages else file_bytes
+            # The operation scope check below reads the printed text of these pages.
+            extracted = _invoice_text(reviewed_bytes, filename, ocr_dpi=INVOICE_REVIEW_OCR_DPI)
+            raw_text = extracted.get("text", "") or ""
+
         if reviewed_data is not None:
-            extracted_data = reviewed_data
+            extracted_data = _with_charge_identities(reviewed_data)
         else:
             with llm_request_overrides(provider_val, model_val):
                 extracted_data = extract_invoice_with_llm(raw_text, file_bytes=file_bytes, filename=filename)
@@ -755,6 +1984,8 @@ async def extract_invoice(
         resolved_op_code = None
         resolved_op_bl = current_bl
         op_bl_number = current_bl
+        resolved_origin_id = None
+        resolved_destination_id = None
         is_master = True
         tariff_quote_id = None
         
@@ -801,7 +2032,7 @@ async def extract_invoice(
                 filter_str = " and ".join(conditions)
                 url = (
                     "mesco_operations?"
-                    "$select=mesco_operationid,mesco_code,mesco_bltype,mesco_masterblno,mesco_xollsp_TariffQuote"
+                    "$select=mesco_operationid,mesco_code,mesco_bltype,mesco_masterblno,mesco_xollsp_TariffQuote,_mesco_origin_value,_mesco_destination_value,_mesco_operation_value"
                     f"&$filter={filter_str}&$top=1"
                 )
                 resp = client.get(url)
@@ -830,6 +2061,7 @@ async def extract_invoice(
                     resolved_op_bl = op.get("mesco_masterblno")
                     is_master = op.get("mesco_bltype") == 886150001
                     op_bl_number = resolved_op_bl
+                    resolved_origin_id, resolved_destination_id = _operation_route_ends(client, op)
                     if op.get("_mesco_xollsp_tariffquote_value"):
                         tariff_quote_id = op["_mesco_xollsp_tariffquote_value"]
                     break
@@ -842,7 +2074,7 @@ async def extract_invoice(
         # Fetch operation details if not resolved yet (e.g. if operation_id was passed explicitly)
         if resolved_op_id and client and not resolved_op_code:
             try:
-                op_url = f"mesco_operations({resolved_op_id})?$select=mesco_code,mesco_bltype,mesco_masterblno,mesco_xollsp_TariffQuote"
+                op_url = f"mesco_operations({resolved_op_id})?$select=mesco_code,mesco_bltype,mesco_masterblno,mesco_xollsp_TariffQuote,_mesco_origin_value,_mesco_destination_value,_mesco_operation_value"
                 op_resp = client.get(op_url)
                 if op_resp.status_code == 200:
                     op_data = op_resp.json()
@@ -850,6 +2082,7 @@ async def extract_invoice(
                     resolved_op_bl = op_data.get("mesco_masterblno")
                     op_bl_number = resolved_op_bl
                     is_master = op_data.get("mesco_bltype") == 886150001
+                    resolved_origin_id, resolved_destination_id = _operation_route_ends(client, op_data)
                     if op_data.get("_mesco_xollsp_tariffquote_value"):
                         tariff_quote_id = op_data["_mesco_xollsp_tariffquote_value"]
             except Exception as metadata_err:
@@ -881,9 +2114,11 @@ async def extract_invoice(
             clean_mbl = re.sub(r"[^a-z0-9]", "", extracted_mbl.lower()) if extracted_mbl else ""
             clean_hbl = re.sub(r"[^a-z0-9]", "", extracted_hbl.lower()) if extracted_hbl else ""
             
+            # Whole-token comparison: "COSCO 6508637890" matches 6508637890,
+            # "65086378901" does not (the old substring test said it did).
             is_matched = bool(
-                (clean_mbl and (clean_mbl in clean_curr or clean_curr in clean_mbl)) or
-                (clean_hbl and (clean_hbl in clean_curr or clean_curr in clean_hbl))
+                (clean_mbl and references_match(extracted_mbl, op_bl_number)) or
+                (clean_hbl and references_match(extracted_hbl, op_bl_number))
             )
         
         dataverse_results = []
@@ -928,6 +2163,21 @@ async def extract_invoice(
                     single_references.get("currencies") or [],
                     float(currency_resolution.get("exchange_rate") or 1.0),
                 )
+                # A Sea Freight line without a route is rejected by Dynamics, so name
+                # the invoice and operation before any record is created.
+                route_label = f"operation {resolved_op_code or resolved_op_id} (invoice {extracted_data.get('vendor_invoice_number') or 'without a number'})"
+                for route_item in line_items:
+                    route_service_id = _user_lookup_id(route_item, "service_id") or (
+                        (lookup_plan.get("services") or {}).get(route_item.get("service_description") or "Invoice Charge") or {}
+                    ).get("id")
+                    if route_service_id:
+                        _sea_freight_route_bindings(
+                            str(route_service_id),
+                            single_references.get("services", []),
+                            resolved_origin_id,
+                            resolved_destination_id,
+                            route_label,
+                        )
 
                 # Bind a chosen operation container, or create one from the
                 # reviewed container number when the operation did not exist
@@ -1001,6 +2251,7 @@ async def extract_invoice(
                         )
                     if extracted_data.get("client_name"):
                         audit_comments.append(f"Client: {extracted_data['client_name']}.")
+                    audit_comments.extend(_invoice_tax_comments(extracted_data, item))
                     if extracted_data.get("withholding_tax_amount") is not None:
                         withholding_amount = float(extracted_data["withholding_tax_amount"])
                         audit_comments.append(
@@ -1013,9 +2264,18 @@ async def extract_invoice(
                     
                     # Bind lookups
                     payload["xollsp_LogisticService@odata.bind"] = f"/xollsp_servicedefinitions({matched_srv})"
+                    payload.update(
+                        _sea_freight_route_bindings(
+                            str(matched_srv),
+                            single_references.get("services", []),
+                            resolved_origin_id,
+                            resolved_destination_id,
+                            route_label,
+                        )
+                    )
                     payload["transactioncurrencyid@odata.bind"] = f"/transactioncurrencies({item_currency_id})"
                     payload["xollsp_Currency@odata.bind"] = f"/transactioncurrencies({item_currency_id})"
-                    payload["mesco_invoicevendor_shippingline@odata.bind"] = f"/mesco_shippinglines({item_vendor_id})"
+                    payload.update(_invoice_vendor_binding(client, item_vendor_id))
                     if tariff_quote_id:
                         payload["xollsp_TariffQuote@odata.bind"] = f"/xollsp_tariffquotes({tariff_quote_id})"
                     if item_container_id:
@@ -1046,7 +2306,7 @@ async def extract_invoice(
                             "id": existing_cost_line_id,
                         })
                     else:
-                        post_resp = client.post("xollsp_quotecostlines", json=payload)
+                        post_resp = _post_cost_line(client, payload)
                         if post_resp.status_code in (200, 201):
                             created_body = post_resp.json()
                             created_body.setdefault("success", True)
@@ -1065,12 +2325,14 @@ async def extract_invoice(
                                 "status_code": post_resp.status_code,
                                 "error": post_resp.text,
                             })
+                    if item.get("source_line_id"):
+                        dataverse_results[-1]["source_line_id"] = item["source_line_id"]
             except Exception as e:
                 response = getattr(e, "response", None)
                 response_text = getattr(response, "text", None)
                 dataverse_error = f"{e}: {response_text}" if response_text else str(e)
                 logger.exception("Failed to post cost lines to Dynamics")
-        
+
         # Include resolved_op_id in response metadata if needed
         if resolved_op_id and not extracted_data.get("operation_id"):
             extracted_data["resolved_operation_id"] = resolved_op_id
@@ -1090,6 +2352,7 @@ async def extract_invoice(
         logger.exception("Invoice extraction endpoint failed")
         return InvoiceExtractResponse(success=False, error=str(exc))
 @router.post("/extract/invoice/multi", response_model=MultiInvoiceExtractResponse, tags=["Invoice Extraction"])
+@_with_extraction_diagnostics("Multi-invoice extraction")
 async def extract_invoice_multi(
     file: Optional[UploadFile] = File(None, description="PDF, image, XLS, or XLSX invoice/debit note file"),
     operation_id: Optional[str] = Form(None, description="Fallback Dynamics operation ID if HBL lookup fails"),
@@ -1139,11 +2402,12 @@ async def extract_invoice_multi(
                 extracted_data = _extract_wecan_excel_invoice(file_bytes, filename)
                 raw_text = ""
             else:
-                extracted = extract_document_text_professionally(file_bytes, filename)
+                extracted = _invoice_text(file_bytes, filename)
+                note_extraction_method(extracted.get("method"))
                 raw_text = extracted.get("text", "")
                 if not raw_text.strip():
                     if str(filename or "").lower().endswith(".pdf"):
-                        raw_text = "[PDF text layer unavailable; inspect the attached PDF directly.]"
+                        raw_text = PDF_WITHOUT_TEXT_PLACEHOLDER
                     else:
                         return MultiInvoiceExtractResponse(success=False, error="No text extracted from file.")
         else:
@@ -1222,6 +2486,9 @@ async def extract_invoice_multi(
         fallback_tariff_quote_id = None
         fallback_origin_id = None
         master_post_error: Optional[str] = None
+        master_candidates: List[Dict[str, Any]] = []
+        master_match_method: Optional[str] = None
+        master_ambiguous_error: Optional[str] = None
 
         if client and (fallback_op_id or master_bl_number):
             if fallback_op_id and not fallback_op_code:
@@ -1249,16 +2516,14 @@ async def extract_invoice_multi(
 
             if not fallback_op_id and master_bl_number:
                 try:
-                    search_url = (
-                        f"mesco_operations?$select=mesco_operationid,mesco_code,mesco_bltype,mesco_masterblno,mesco_xollsp_TariffQuote,_mesco_origin_value"
-                        f"&$filter=mesco_masterblno eq '{master_bl_number}' "
-                        "and mesco_bltype eq 886150001&$top=1"
-                    )
-                    search_resp = client.get(search_url)
-                    if search_resp.status_code == 200:
-                        results = search_resp.json().get("value", [])
-                        if results:
-                            op = results[0]
+                    master_match = _resolve_invoice_operation(client, master_bl_number, "master")
+                    master_candidates = master_match["candidates"]
+                    if master_match["error"]:
+                        master_ambiguous_error = master_match["error"]
+                    if master_match["row"]:
+                        if True:
+                            op = master_match["row"]
+                            master_match_method = master_match["match_method"]
                             fallback_op_id = op["mesco_operationid"]
                             fallback_op_code = op.get("mesco_code")
                             fallback_is_master = op.get("mesco_bltype") == 886150001
@@ -1452,22 +2717,19 @@ async def extract_invoice_multi(
             group_tariff_quote_id = None
             group_operation_ready = True
 
+            house_ambiguous = False
             if client and hbl:
                 try:
-                    safe_hbl = str(hbl).replace("'", "''")
-                    hbl_filter = (
-                        f"mesco_masterblno eq '{safe_hbl}' "
-                        "and mesco_bltype eq 886150002"
-                    )
-                    hbl_url = (
-                        f"mesco_operations?$select=mesco_operationid,mesco_code,mesco_bltype,mesco_masterblno,mesco_xollsp_TariffQuote"
-                        f"&$filter={hbl_filter}&$top=1"
-                    )
-                    hbl_resp = client.get(hbl_url)
-                    if hbl_resp.status_code == 200:
-                        hbl_results = hbl_resp.json().get("value", [])
-                        if hbl_results:
-                            hop = hbl_results[0]
+                    house_match = _resolve_invoice_operation(client, hbl, "house")
+                    gr.operation_candidates = house_match["candidates"]
+                    if house_match["error"]:
+                        house_ambiguous = len(house_match["candidates"]) > 1
+                        group_operation_ready = not house_ambiguous
+                        gr.errors.append(house_match["error"])
+                    if house_match["row"]:
+                        if True:
+                            hop = house_match["row"]
+                            gr.operation_match_method = house_match["match_method"]
                             group_op_id = hop["mesco_operationid"]
                             group_op_code = hop.get("mesco_code")
                             group_is_master = hop.get("mesco_bltype") == 886150001
@@ -1505,11 +2767,19 @@ async def extract_invoice_multi(
             # already-resolved master as a fallback. The fallback must not
             # depend on post_to_dataverse, or a dry run would report an
             # operation that the real post would then refuse to use.
-            if not group_op_id and not is_excel_invoice:
+            if not group_op_id and not is_excel_invoice and not house_ambiguous:
                 group_op_id = fallback_op_id
                 group_op_code = fallback_op_code
                 group_is_master = fallback_is_master
                 group_tariff_quote_id = fallback_tariff_quote_id
+                if group_op_id and not gr.operation_candidates:
+                    gr.operation_candidates = master_candidates
+                    gr.operation_match_method = master_match_method
+            if master_ambiguous_error and not group_op_id:
+                group_operation_ready = False
+                gr.operation_candidates = gr.operation_candidates or master_candidates
+                if master_ambiguous_error not in gr.errors:
+                    gr.errors.append(master_ambiguous_error)
 
             gr.resolved_operation_id = group_op_id
             gr.resolved_operation_code = group_op_code
@@ -1622,7 +2892,7 @@ async def extract_invoice_multi(
                             payload["transactioncurrencyid@odata.bind"] = f"/transactioncurrencies({item_curr_id})"
                             payload["xollsp_Currency@odata.bind"] = f"/transactioncurrencies({item_curr_id})"
                         if item_vendor_id:
-                            payload["mesco_invoicevendor_shippingline@odata.bind"] = f"/mesco_shippinglines({item_vendor_id})"
+                            payload.update(_invoice_vendor_binding(client, item_vendor_id))
                         if group_tariff_quote_id:
                             payload["xollsp_TariffQuote@odata.bind"] = f"/xollsp_tariffquotes({group_tariff_quote_id})"
                         if item_container_id:
