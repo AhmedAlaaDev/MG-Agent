@@ -13,6 +13,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from app.application.shipment_references import (
     is_container_reference,
     labelled_bill_of_lading,
+    add_reference_warning,
+    bill_owned_values,
     labelled_container,
     other_labelled_references,
     EVIDENCE_KEY,
@@ -20,6 +22,8 @@ from app.application.shipment_references import (
     same_reference_read,
     shipment_evidence,
 )
+
+SHIPMENT_CONFIRM_WARNING = "Confirm the shipment references before submission."
 
 PAYABLE_LABELS: Tuple[str, ...] = (
     "TOTAL AMOUNT DUE",
@@ -330,8 +334,10 @@ def _saco_totals(lines: List[str], charge_indices: List[int], charges: List[Dict
     return subtotal, tax, payable
 
 
-def _saco_container(joined: str) -> Optional[str]:
+def _saco_container(joined: str, owned_as_bl: frozenset = frozenset()) -> Optional[str]:
     for token in re.findall(r"\b[A-Z]{4}[A-Z0-9]{6,8}\b", joined.upper()):
+        if token in owned_as_bl:
+            continue  # a value labelled as a B/L is never a container, whatever its shape
         suffix = token[4:].translate(str.maketrans({"S": "5", "O": "0", "I": "1"}))
         variants = [suffix]
         if len(suffix) == 8:
@@ -362,7 +368,8 @@ def _is_saco_container_token(token: str) -> bool:
     return re.fullmatch(r"\d{6,8}", suffix) is not None
 
 
-def _saco_shipment_references(lines: List[str], owned_elsewhere: frozenset = frozenset()) -> Tuple[Optional[str], Optional[str]]:
+def _saco_shipment_references(lines: List[str], owned_elsewhere: frozenset = frozenset(),
+                              bill_owned: frozenset = frozenset()) -> Tuple[Optional[str], Optional[str]]:
     """Container and B/L from the printed line that carries the arrival date.
 
     The container is printed first and the B/L last. The booking number sits on the next line and looks
@@ -378,8 +385,11 @@ def _saco_shipment_references(lines: List[str], owned_elsewhere: frozenset = fro
         ]
         if len(tokens) < 2:
             continue
+        container_tokens = [token for token in tokens if token not in bill_owned]
+        if not container_tokens:
+            continue
         # OCR reads the O of an owner code as a zero.
-        container = _saco_container(tokens[0][:4].translate(str.maketrans("0158", "OISB")) + tokens[0][4:])
+        container = _saco_container(container_tokens[0][:4].translate(str.maketrans("0158", "OISB")) + container_tokens[0][4:])
         # A positional token is a B/L only when no other field owns it: not a booking, voyage, invoice or
         # another container, and not a read of this container.
         bill_of_lading = next(
@@ -408,9 +418,10 @@ def _saco_identity(raw: Dict[str, Any], joined: str) -> Dict[str, Any]:
     # Every reference owned by another field (booking, voyage, invoice, a further container) is excluded from every
     # B/L source below, so no positional or fallback reading can take it.
     owned_elsewhere = frozenset(other_labelled_references(lines))
-    printed_container, printed_bill_of_lading = _saco_shipment_references(lines, owned_elsewhere)
+    bill_owned = frozenset(bill_owned_values(lines))
+    printed_container, printed_bill_of_lading = _saco_shipment_references(lines, owned_elsewhere, bill_owned)
     # A labelled value is the strongest evidence; the positional reading of the arrival-date line is the fallback.
-    container = labelled_container(lines) or printed_container or _saco_container(joined)
+    container = labelled_container(lines) or printed_container or _saco_container(joined, bill_owned)
     containers = [container] if container else []
     bill_of_lading = (
         labelled_bill_of_lading(lines, containers)
@@ -462,13 +473,19 @@ def _saco_document(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     currency = _saco_currency(lines, joined)
     charges, charge_indices = _saco_charges(lines, currency)
     totals = _saco_totals(lines, charge_indices, charges)
-    return {
+    document = {
         **identity,
         **_saco_amount_fields(currency, charges, totals),
         "source_pages": raw["pages"],
-        "warnings": _saco_warnings(identity, charges),
         "requires_review": True,
     }
+    # Warnings found during identity validation are kept; the shipment-reference prompt carries its own code.
+    for warning in _saco_warnings(identity, charges):
+        if warning == SHIPMENT_CONFIRM_WARNING:
+            add_reference_warning(document, "shipment_references_to_confirm", warning)
+        else:
+            document["warnings"] = list(document.get("warnings") or []) + [warning]
+    return document
 
 
 def _saco_warnings(identity: Dict[str, Any], charges: List[Dict[str, Any]]) -> List[str]:
@@ -478,7 +495,7 @@ def _saco_warnings(identity: Dict[str, Any], charges: List[Dict[str, Any]]) -> L
     if not identity.get("vendor_vat_number"):
         warnings.append("Vendor tax registration number was not recognized.")
     if not identity.get("bill_of_lading") or not identity.get("container_number"):
-        warnings.append("Confirm the shipment references before submission.")
+        warnings.append(SHIPMENT_CONFIRM_WARNING)
     return warnings
 
 

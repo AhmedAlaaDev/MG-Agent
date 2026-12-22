@@ -577,3 +577,86 @@ def test_cross_path_matrix_boundary_fallback_and_deterministic_enrichment_agree(
     assert to_invoice_payload(document)["master_bl_number"] == expected
     assert _operation_match_key(document)[0] == (expected or "")
     assert "_shipment_evidence" not in document
+
+
+# --- Bidirectional reference separation: a verified B/L is never a container, and a container never a B/L -------
+
+def _assert_pair_with_final_validation(lines, bill_of_lading, container):
+    """Identity and the full extraction path, after the final validation step."""
+    from app.application.shipment_references import finalize_shipment_references
+
+    identity = _saco_identity({"lines": lines}, "\n".join(lines))
+    assert (identity["bill_of_lading"], identity["container_number"]) == (bill_of_lading, container)
+    document = _pipeline(lines)
+    finalize_shipment_references(document)
+    assert (document["bill_of_lading"], document["container_number"]) == (bill_of_lading, container)
+
+
+def test_a_labelled_container_shaped_bl_with_no_container_is_never_a_container():
+    for bill in ("ABCD1234567", "MSCU1234567"):
+        _assert_pair_with_final_validation(_row_only(f"{bill} : رقم البوليصة"), bill, None)
+
+
+def test_a_labelled_bl_and_a_separate_container_keep_their_own_fields():
+    _assert_pair_with_final_validation(
+        _saco_lines("OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول ABCD1234567 : رقم البوليصة"),
+        "ABCD1234567", CONTAINER,
+    )
+
+
+def test_a_container_without_a_bl_keeps_the_container_and_no_bl():
+    _assert_pair_with_final_validation(_saco_lines("OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول"), None, CONTAINER)
+
+
+def test_multiple_containers_with_a_labelled_bl_keep_the_bl_and_the_first_container():
+    _assert_pair_with_final_validation(
+        _saco_lines("OOCU6908510 : رقم الحاوية CSNU8291582 : رقم الحاوية 30-11-2026 : تاريخ الوصول ABCD1234567 : رقم البوليصة"),
+        "ABCD1234567", CONTAINER,
+    )
+
+
+def test_both_references_absent_stay_absent():
+    _assert_pair_with_final_validation(_row_only("No shipment references are printed on this row."), None, None)
+
+
+def test_an_ai_container_that_is_a_printed_bl_is_rejected_and_the_printed_bl_kept():
+    from app.application.shipment_references import finalize_shipment_references  # noqa: F401
+
+    lines = _row_only("ABCD1234567 : رقم البوليصة")
+    document, key, payload = _run_sequence(lines, None, ai_container="ABCD1234567")
+    assert (document["bill_of_lading"], document["container_number"]) == ("ABCD1234567", None)
+    assert payload["master_bl_number"] == "ABCD1234567"
+
+
+def test_an_ai_bl_that_is_a_printed_container_is_rejected_and_the_printed_container_kept():
+    lines = _saco_lines("OOCU6908510 : رقم الحاوية 30-11-2026 : تاريخ الوصول")
+    document, key, payload = _run_sequence(lines, "OOCU6908510", ai_container=CONTAINER)
+    assert (document["bill_of_lading"], document["container_number"]) == (None, CONTAINER)
+    assert payload["master_bl_number"] is None
+
+
+def test_a_printed_bl_survives_a_conflicting_ai_bl_and_an_ai_container_fills_only_a_missing_container():
+    lines = _row_only("ABCD1234567 : رقم البوليصة")
+    document, key, payload = _run_sequence(lines, "OOCU6908510", ai_container=CONTAINER)
+    assert document["bill_of_lading"] == "ABCD1234567"
+    assert document["container_number"] == CONTAINER
+
+
+def test_the_boundary_fallback_keeps_a_labelled_bl_without_turning_it_into_a_container(review):
+    text = "Shipment details\nABCD1234567 : رقم البوليصة"
+    _, dumped = _review_run(review, text, _ai("ABCD1234567", container=None))
+    document = dumped["documents"][0]
+    assert document["bill_of_lading"] == "ABCD1234567"
+    assert document["container_number"] is None
+    assert document["invoice_payload"]["master_bl_number"] == "ABCD1234567"
+
+
+def test_shipment_warnings_carry_stable_codes_and_never_ask_for_typing_into_the_read_only_bl(review):
+    text = "Shipment details\nOOCU6908510 : رقم الحاوية"
+    _, dumped = _review_run(review, text, _ai("PSLSZXALE02145", container=CONTAINER))
+    document = dumped["documents"][0]
+    codes = {item["code"] for item in document["reference_warnings"]}
+    assert "bl_unverified" in codes
+    for item in document["reference_warnings"]:
+        assert "enter" not in item["message"].lower()
+        assert item["message"] in document["warnings"]

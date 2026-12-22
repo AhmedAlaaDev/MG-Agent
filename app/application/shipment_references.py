@@ -146,12 +146,15 @@ def labelled_container(lines: Sequence[str]) -> Optional[str]:
 
 EVIDENCE_KEY = "_shipment_evidence"
 BILL_OF_LADING_MISMATCH_WARNING = (
-    "The B/L read from the page was a container or another reference; enter the B/L from the document."
+    "The B/L read from the page was a container or another reference and has been left empty."
 )
 BILL_OF_LADING_UNVERIFIED_WARNING = (
-    "The B/L from the AI reading could not be checked against the document text, so it is not used; "
-    "enter the B/L from the document."
+    "The AI reading of the B/L could not be checked against the document text, so it has been left empty."
 )
+CONTAINER_MISMATCH_WARNING = "The container read from the page was a B/L and has been left empty."
+REFERENCE_CODE_MISMATCH = "bl_mismatch"
+REFERENCE_CODE_UNVERIFIED = "bl_unverified"
+REFERENCE_CODE_CONTAINER = "container_mismatch"
 
 
 def container_shaped(token: str) -> bool:
@@ -164,7 +167,7 @@ def container_shaped(token: str) -> bool:
 def shipment_evidence(lines: Sequence[str]) -> Dict[str, Any]:
     """The printed evidence of one document: every container it shows, every value owned by another field, its
     labelled B/L and its own text. Kept per document, so one invoice's evidence never reaches another."""
-    bill_owned = {token for line in lines for _, token in _labelled_candidates(line, BILL_OF_LADING_LABELS)}
+    bill_owned = bill_owned_values(lines)
     containers: List[str] = []
     for line in lines:
         for _, token in _labelled_candidates(line, CONTAINER_LABELS):
@@ -178,17 +181,35 @@ def shipment_evidence(lines: Sequence[str]) -> Dict[str, Any]:
     return {
         "containers": containers,
         "other": sorted(other),
+        "bill_owned": sorted(bill_owned),
         "labelled_bl": labelled_bill_of_lading(lines, containers),
         "text": text,
         "verified": True,
     }
 
 
+def bill_owned_values(lines: Sequence[str]) -> set:
+    """Values explicitly labelled as a Bill of Lading. Their shape never makes them a container."""
+    return {token for line in lines for _, token in _labelled_candidates(line, BILL_OF_LADING_LABELS)}
+
+
+def add_reference_warning(document: Dict[str, Any], code: str, message: str) -> None:
+    """A shipment-reference warning: a stable code for the interface, and the same text for the record."""
+    warnings = list(document.get("warnings") or [])
+    references = list(document.get("reference_warnings") or [])
+    if message not in warnings:
+        warnings.append(message)
+    if not any(item.get("message") == message for item in references):
+        references.append({"code": code, "message": message})
+    document["warnings"] = warnings
+    document["reference_warnings"] = references
+
+
 def boundary_evidence(printed_text: str) -> Dict[str, Any]:
     """Evidence for a document built by the AI boundary fallback. With no printed text there is nothing to verify
     against, so every AI reading stays unverified. Only text that was actually read counts as printed."""
     if not printed_text or not printed_text.strip():
-        return {"containers": [], "other": [], "labelled_bl": None, "text": "", "verified": False}
+        return {"containers": [], "other": [], "bill_owned": [], "labelled_bl": None, "text": "", "verified": False}
     return shipment_evidence(printed_text.splitlines())
 
 
@@ -199,45 +220,53 @@ def _printed(candidate: str, text: str) -> bool:
 
 def reject_container_bill_of_lading(document: Dict[str, Any], evidence_lines: Optional[Sequence[str]] = None,
                                     fallback: Optional[str] = None, extra_containers: Sequence[str] = ()) -> bool:
-    """Final B/L validation for one document, against its own printed evidence.
-
-    A B/L is kept only when it is printed in the document and is not a container read (any container the document
-    shows), a value owned by another field (booking, voyage, invoice, tax, another container) or the invoice or
-    VAT number. A rejected B/L is replaced by the printed labelled B/L, then by an independently supported AI
-    reading (one printed in the document), otherwise it is left empty. Returns True when the B/L changed.
-    """
+    """Final shipment-reference validation for one document, against its own printed evidence. It works in both
+    directions: a container that the document prints as a B/L is removed, and a B/L that is a container read, a
+    value owned by another field, the invoice or VAT number, or not printed in the document is not kept.
+    A rejected B/L is replaced by the printed labelled B/L, then by an AI reading the document itself prints,
+    otherwise it is left empty. Returns True when a reference changed."""
     evidence = shipment_evidence(evidence_lines) if evidence_lines else document.get(EVIDENCE_KEY)
+    changed = False
+    container = document.get("container_number")
+    if container and evidence is not None and container.upper() in set(evidence.get("bill_owned", [])):
+        document["container_number"] = None
+        add_reference_warning(document, REFERENCE_CODE_CONTAINER, CONTAINER_MISMATCH_WARNING)
+        changed = True
     primary = [document["container_number"]] if document.get("container_number") else []
     containers = list(dict.fromkeys(primary + list((evidence or {}).get("containers", [])) + list(extra_containers)))
     bill = document.get("bill_of_lading")
     if evidence is None:
         # No printed text to check against: only the container test applies.
         if not bill or not containers or not is_container_reference(bill, containers):
-            return False
+            return changed
         replacement = fallback if fallback and not is_container_reference(fallback, containers) else None
-    else:
-        reference_values = [str(value).upper() for value in (document.get("document_reference"), document.get("vendor_vat_number")) if value]
+        document["bill_of_lading"] = replacement
+        if replacement is None:
+            add_reference_warning(document, REFERENCE_CODE_MISMATCH, BILL_OF_LADING_MISMATCH_WARNING)
+        return True
+    reference_values = [str(value).upper() for value in (document.get("document_reference"), document.get("vendor_vat_number")) if value]
 
-        def acceptable(candidate: Optional[str]) -> bool:
-            if not candidate:
-                return False
-            upper = candidate.upper()
-            if upper in evidence["other"] or upper in reference_values:
-                return False
-            if is_container_reference(candidate, containers):
-                return False
-            return _printed(candidate, evidence["text"])
-
-        if acceptable(bill):
+    def acceptable(candidate: Optional[str]) -> bool:
+        if not candidate:
             return False
-        replacement = next((value for value in (evidence.get("labelled_bl"), fallback) if acceptable(value)), None)
+        upper = candidate.upper()
+        if upper in evidence["other"] or upper in reference_values:
+            return False
+        if is_container_reference(candidate, containers):
+            return False
+        return _printed(candidate, evidence["text"])
+
+    if acceptable(bill):
+        return changed
+    replacement = next((value for value in (evidence.get("labelled_bl"), fallback) if acceptable(value)), None)
     if bill is None and replacement is None:
-        return False
+        return changed
     document["bill_of_lading"] = replacement
     if replacement is None and bill:
-        printed = evidence is not None and _printed(bill, evidence["text"])
-        message = BILL_OF_LADING_MISMATCH_WARNING if printed or evidence is None else BILL_OF_LADING_UNVERIFIED_WARNING
-        document["warnings"] = list(document.get("warnings") or []) + [message]
+        if _printed(bill, evidence["text"]):
+            add_reference_warning(document, REFERENCE_CODE_MISMATCH, BILL_OF_LADING_MISMATCH_WARNING)
+        else:
+            add_reference_warning(document, REFERENCE_CODE_UNVERIFIED, BILL_OF_LADING_UNVERIFIED_WARNING)
     return True
 
 
