@@ -425,6 +425,9 @@ def review(monkeypatch):
         state["searched"].append((reference, container_number))
         return {"status": "not_found", "extracted_reference": reference, "selected_operation_id": None, "candidates": []}
 
+    # The review reads the text layer first; a text PDF yields the same printed text, so the controlled text is
+    # served there too. OCR is still stubbed for the scanned fallback.
+    monkeypatch.setattr(invoices, "extract_document_text_layer", lambda *_a, **_k: {"text": state["text"], "method": "native", "page_count": 1})
     monkeypatch.setattr(invoices, "extract_document_text_professionally", fake_ocr)
     monkeypatch.setattr(ai_extractor, "extract_invoice_with_llm", fake_ai)
     monkeypatch.setattr(ai_extractor, "normalize_invoice_result", lambda result, *_a, **_k: result)
